@@ -1,0 +1,377 @@
+;;;; Standalone surfaceless EGL/GLES3 verification suite for glisp/egl.
+;;;; Run via: make test-egl
+;;;; Requires: build/libglisp_egl.so
+
+(require :asdf)
+(let* ((test-dir (make-pathname :name nil :type nil :defaults *load-truename*))
+       (repo-root (truename (merge-pathnames "../" test-dir))))
+  (asdf:load-asd (merge-pathnames "glisp.asd" repo-root))
+  (asdf:load-system "glisp/egl"))
+
+(defpackage #:glisp.egl-tests
+  (:use #:cl)
+  (:local-nicknames (#:sh  #:glisp)
+                    (#:egl #:glisp.egl)))
+
+(in-package #:glisp.egl-tests)
+
+(defvar *pass-count* 0)
+(defvar *fail-count* 0)
+
+(defmacro check (label &body body)
+  `(handler-case
+       (if (progn ,@body)
+           (progn
+             (incf *pass-count*)
+             (format t "  [PASS] ~A~%" ,label))
+           (progn
+             (incf *fail-count*)
+             (format t "  [FAIL] ~A~%" ,label)))
+     (error (c)
+       (incf *fail-count*)
+       (format t "  [FAIL] ~A (error: ~A)~%" ,label c))))
+
+(defun near-u8-p (actual expected &optional (tol 4))
+  (<= (abs (- actual expected)) tol))
+
+(defun rgba-pixel (buf width x y)
+  (let ((off (* (+ (* y width) x) 4)))
+    (values (aref buf (+ off 0))
+            (aref buf (+ off 1))
+            (aref buf (+ off 2))
+            (aref buf (+ off 3)))))
+
+(defun sap-bgra-pixel (sap stride x y)
+  (let ((off (+ (* y stride) (* x 4))))
+    (values (sb-sys:sap-ref-8 sap (+ off 2))  ; R
+            (sb-sys:sap-ref-8 sap (+ off 1))  ; G
+            (sb-sys:sap-ref-8 sap (+ off 0))  ; B
+            (sb-sys:sap-ref-8 sap (+ off 3))))) ; A
+
+(defun octets-stats (buf width height)
+  "Return (VALUES DISTINCT-COUNT MEAN-R MEAN-G MEAN-B NONZERO-COUNT) for straight RGBA octets."
+  (let ((seen (make-hash-table :test #'eql))
+        (sum-r 0) (sum-g 0) (sum-b 0) (nonzero 0)
+        (total (* width height)))
+    (dotimes (y height)
+      (dotimes (x width)
+        (multiple-value-bind (r g b a) (rgba-pixel buf width x y)
+          (let ((packed (logior (ash a 24) (ash r 16) (ash g 8) b)))
+            (unless (zerop packed) (incf nonzero))
+            (setf (gethash packed seen) t)
+            (incf sum-r r)
+            (incf sum-g g)
+            (incf sum-b b)))))
+    (values (hash-table-count seen)
+            (/ (float sum-r 1.0f0) (max 1 total))
+            (/ (float sum-g 1.0f0) (max 1 total))
+            (/ (float sum-b 1.0f0) (max 1 total))
+            nonzero)))
+
+(defparameter *gradient-frag-es300*
+  "#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 out_color;
+void main() {
+    out_color = vec4(v_uv.x, 0.0, v_uv.y, 1.0);
+}
+")
+
+(defparameter *invalid-frag-es300*
+  "#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 out_color;
+void main() {
+    out_color = this_symbol_does_not_exist + vec4(1.0);
+}
+")
+
+(defparameter *uniforms-frag-es300*
+  "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_scale;
+uniform float u_f;
+uniform int u_i;
+uniform vec2 u_v2;
+uniform vec3 u_v3;
+uniform vec4 u_v4;
+out vec4 out_color;
+void main() {
+    float r = clamp(u_time * 0.1 + u_f + u_v2.x, 0.0, 1.0);
+    float g = clamp(float(u_i) * 0.1 + u_v3.y + u_v4.g, 0.0, 1.0);
+    float b = clamp(u_scale * 0.1 + u_v2.y + u_v3.z + u_v4.b + (u_resolution.x > 0.0 ? 0.05 : 0.0), 0.0, 1.0);
+    out_color = vec4(r, g, b, u_v4.a);
+}
+")
+
+(defparameter *sampler-invert-frag-es300*
+  "#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 out_color;
+void main() {
+    vec4 c = texture(u_tex, v_uv);
+    out_color = vec4(1.0 - c.r, 1.0 - c.g, 1.0 - c.b, 1.0);
+}
+")
+
+(defun run-tests ()
+  (format t "~&=== glisp/egl headless Mesa GLES3 tests ===~%")
+
+  ;; -------------------------------------------------------------------------
+  ;; 1. Headless EGL/GLES3 availability & renderer info
+  ;; -------------------------------------------------------------------------
+  (check "egl-available-p succeeds under headless Mesa EGL"
+    (egl:egl-available-p))
+
+  (let ((info (egl:egl-renderer-info)))
+    (format t "~&[INFO] EGL renderer: ~A~%" info)
+    (check "egl-renderer-info returns non-empty renderer string"
+      (and (stringp info) (plusp (length info)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; 2. Valid compilation & real Mesa error logs on invalid GLSL
+  ;; -------------------------------------------------------------------------
+  (let ((grad-prog nil))
+    (unwind-protect
+         (progn
+           (check "egl-compile compiles valid #version 300 es gradient shader"
+             (multiple-value-bind (prog err) (egl:egl-compile *gradient-frag-es300*)
+               (setf grad-prog prog)
+               (and (integerp prog) (plusp prog) (null err))))
+
+           (check "egl-compile rejects invalid GLSL with real Mesa error log"
+             (multiple-value-bind (prog err) (egl:egl-compile *invalid-frag-es300*)
+               (and (null prog)
+                    (stringp err)
+                    (> (length err) 5))))
+
+           ;; -----------------------------------------------------------------
+           ;; 3. 64x64 top-left UV gradient in BOTH :rgba and :bgra-premul
+           ;; -----------------------------------------------------------------
+           (let ((rgba (and grad-prog (egl:egl-render-to-octets grad-prog 64 64 :format :rgba))))
+             (check "64x64 gradient renders to :rgba octets with exact top-left UV orientation"
+               (and rgba
+                    (= (length rgba) (* 64 64 4))
+                    (multiple-value-bind (r g b a) (rgba-pixel rgba 64 0 0)
+                      (and (near-u8-p r 0 8) (near-u8-p g 0 2) (near-u8-p b 0 8) (= a 255)))
+                    (multiple-value-bind (r g b a) (rgba-pixel rgba 64 63 0)
+                      (and (near-u8-p r 255 8) (near-u8-p g 0 2) (near-u8-p b 0 8) (= a 255)))
+                    (multiple-value-bind (r g b a) (rgba-pixel rgba 64 0 63)
+                      (and (near-u8-p r 0 8) (near-u8-p g 0 2) (near-u8-p b 255 8) (= a 255)))
+                    (multiple-value-bind (r g b a) (rgba-pixel rgba 64 63 63)
+                      (and (near-u8-p r 255 8) (near-u8-p g 0 2) (near-u8-p b 255 8) (= a 255))))))
+
+           (let* ((stride (+ (* 64 4) 16))
+                  (alien (sb-alien:make-alien (sb-alien:unsigned 8) (* 64 stride))))
+             (unwind-protect
+                  (let* ((sap (sb-alien:alien-sap alien))
+                         (ok (and grad-prog
+                                  (egl:egl-render-to-sap grad-prog sap 64 64 stride 0.0f0 1.0f0
+                                                         :format :bgra-premul))))
+                    (check "64x64 gradient renders to :bgra-premul SAP with padded stride and exact UV orientation"
+                      (and ok
+                           (multiple-value-bind (r g b a) (sap-bgra-pixel sap stride 0 0)
+                             (and (near-u8-p r 0 8) (near-u8-p g 0 2) (near-u8-p b 0 8) (= a 255)))
+                           (multiple-value-bind (r g b a) (sap-bgra-pixel sap stride 63 0)
+                             (and (near-u8-p r 255 8) (near-u8-p g 0 2) (near-u8-p b 0 8) (= a 255)))
+                           (multiple-value-bind (r g b a) (sap-bgra-pixel sap stride 0 63)
+                             (and (near-u8-p r 0 8) (near-u8-p g 0 2) (near-u8-p b 255 8) (= a 255)))
+                           (multiple-value-bind (r g b a) (sap-bgra-pixel sap stride 63 63)
+                             (and (near-u8-p r 255 8) (near-u8-p g 0 2) (near-u8-p b 255 8) (= a 255))))))
+               (sb-alien:free-alien alien))))
+      (when grad-prog (egl:egl-destroy-program grad-prog))))
+
+  ;; -------------------------------------------------------------------------
+  ;; 4. All uniform types (u_time, u_scale, float, int, vec2, vec3, vec4)
+  ;; -------------------------------------------------------------------------
+  (let ((u-prog nil))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (prog err) (egl:egl-compile *uniforms-frag-es300*)
+             (declare (ignore err))
+             (setf u-prog prog))
+           (check "uniforms test shader compiles"
+             (and (integerp u-prog) (plusp u-prog)))
+           (let* ((uniforms (egl:normalize-uniform
+                             '((:u-f  :float 0.25)
+                               ("u_i" :int   3)
+                               (:u-v2 :vec2  #(0.15 0.10))
+                               ("u_v3" :vec3 (0.0 0.20 0.15))
+                               (:u-v4 :vec4  #(0.0 0.10 0.20 1.0)))))
+                  ;; Expected:
+                  ;;   r = 2.0*0.1 + 0.25 + 0.15 = 0.60 -> ~153
+                  ;;   g = 3*0.1   + 0.20 + 0.10 = 0.60 -> ~153
+                  ;;   b = 2.0*0.1 + 0.10 + 0.15 + 0.20 + 0.05 = 0.70 -> ~179
+                  ;;   a = 1.0 -> 255
+                  (octets (and u-prog
+                               (egl:egl-render-to-octets u-prog 32 32
+                                                         :time 2.0f0
+                                                         :scale 2.0f0
+                                                         :uniforms uniforms
+                                                         :format :rgba))))
+             (check "all scalar/vector uniforms (u_time, u_scale, float, int, vec2, vec3, vec4) match expected RGB"
+               (and octets
+                    (multiple-value-bind (r g b a) (rgba-pixel octets 32 16 16)
+                      (and (near-u8-p r 153 4)
+                           (near-u8-p g 153 4)
+                           (near-u8-p b 179 4)
+                           (= a 255)))))))
+      (when u-prog (egl:egl-destroy-program u-prog))))
+
+  ;; -------------------------------------------------------------------------
+  ;; 5. sampler2D upload, sampling & inversion (:rgba octets & :bgra-premul SAP)
+  ;; -------------------------------------------------------------------------
+  (let ((samp-prog nil)
+        (tex-rgba nil)
+        (tex-bgra nil)
+        (src-rgba (make-array (* 32 32 4) :element-type '(unsigned-byte 8) :initial-element 0))
+        (bgra-stride (+ (* 32 4) 8))
+        (bgra-alien nil))
+    (unwind-protect
+         (progn
+           ;; Top half: R=240, G=20, B=10, A=255; Bottom half: R=10, G=220, B=30, A=255
+           (setf bgra-alien (sb-alien:make-alien (sb-alien:unsigned 8) (* 32 bgra-stride)))
+           (let ((bgra-sap (sb-alien:alien-sap bgra-alien)))
+             (dotimes (y 32)
+               (let ((r (if (< y 16) 240 10))
+                     (g (if (< y 16) 20 220))
+                     (b (if (< y 16) 10 30)))
+                 (dotimes (x 32)
+                   (let ((o (* (+ (* y 32) x) 4))
+                         (bo (+ (* y bgra-stride) (* x 4))))
+                     (setf (aref src-rgba (+ o 0)) r
+                           (aref src-rgba (+ o 1)) g
+                           (aref src-rgba (+ o 2)) b
+                           (aref src-rgba (+ o 3)) 255)
+                     (setf (sb-sys:sap-ref-8 bgra-sap (+ bo 0)) b
+                           (sb-sys:sap-ref-8 bgra-sap (+ bo 1)) g
+                           (sb-sys:sap-ref-8 bgra-sap (+ bo 2)) r
+                           (sb-sys:sap-ref-8 bgra-sap (+ bo 3)) 255)))))
+             (setf tex-rgba (egl:egl-upload-octets src-rgba 32 32 :format :rgba))
+             (setf tex-bgra (egl:egl-upload-bgra-sap bgra-sap 32 32 bgra-stride)))
+           (multiple-value-bind (prog err) (egl:egl-compile *sampler-invert-frag-es300*)
+             (declare (ignore err))
+             (setf samp-prog prog))
+           (check "sampler2D texture uploads (RGBA octets & BGRA SAP) and invert shader compile"
+             (and (integerp tex-rgba) (plusp tex-rgba)
+                  (integerp tex-bgra) (plusp tex-bgra)
+                  (integerp samp-prog) (plusp samp-prog)))
+           (let ((out-rgba (and samp-prog tex-rgba
+                                (egl:egl-render-to-octets
+                                 samp-prog 32 32
+                                 :uniforms (list (egl:normalize-uniform "u_tex" :sampler2d tex-rgba))
+                                 :format :rgba)))
+                 (out-bgra (and samp-prog tex-bgra
+                                (egl:egl-render-to-octets
+                                 samp-prog 32 32
+                                 :uniforms (list (egl:normalize-uniform :u-tex :sampler2d tex-bgra))
+                                 :format :rgba))))
+             (check "sampler2D invert shader accurately samples uploaded RGBA and BGRA textures"
+               (and out-rgba out-bgra
+                    (multiple-value-bind (r1 g1 b1 a1) (rgba-pixel out-rgba 32 16 4)
+                      (and (near-u8-p r1 15 4) (near-u8-p g1 235 4) (near-u8-p b1 245 4) (= a1 255)))
+                    (multiple-value-bind (r2 g2 b2 a2) (rgba-pixel out-rgba 32 16 28)
+                      (and (near-u8-p r2 245 4) (near-u8-p g2 35 4) (near-u8-p b2 225 4) (= a2 255)))
+                    (multiple-value-bind (r3 g3 b3 a3) (rgba-pixel out-bgra 32 16 4)
+                      (and (near-u8-p r3 15 4) (near-u8-p g3 235 4) (near-u8-p b3 245 4) (= a3 255)))
+                    (multiple-value-bind (r4 g4 b4 a4) (rgba-pixel out-bgra 32 16 28)
+                      (and (near-u8-p r4 245 4) (near-u8-p g4 35 4) (near-u8-p b4 225 4) (= a4 255)))))))
+      (when tex-rgba (egl:egl-destroy-texture tex-rgba))
+      (when tex-bgra (egl:egl-destroy-texture tex-bgra))
+      (when samp-prog (egl:egl-destroy-program samp-prog))
+      (when bgra-alien (sb-alien:free-alien bgra-alien))))
+
+  ;; -------------------------------------------------------------------------
+  ;; 6. Compile & Render ALL 6 Built-in glisp Lisp Shaders in Real Mesa GLES 3.2
+  ;; -------------------------------------------------------------------------
+  (let ((names '(:litho-archival :motif-woven-sheen :aurora-wave
+                 :cadr-blueprint :plasma-prism :litho-bevel-sheen))
+        (means nil)
+        (all-ok t))
+    (dolist (name names)
+      (multiple-value-bind (octets err)
+          (egl:egl-render-shader-to-octets name 64 48 :time 1.25f0 :scale 1.0f0 :format :rgba)
+        (if (and octets (null err) (= (length octets) (* 64 48 4)))
+            (multiple-value-bind (distinct mr mg mb nonzero)
+                (octets-stats octets 64 48)
+              (unless (and (> distinct 8) (= nonzero (* 64 48)))
+                (format t "  [WARN] Shader ~S had distinct=~D nonzero=~D~%" name distinct nonzero)
+                (setf all-ok nil))
+              (push (list name mr mg mb) means))
+            (progn
+              (format t "  [WARN] Shader ~S failed in Mesa GLES: ~A~%" name err)
+              (setf all-ok nil)))))
+    (let ((distinct-pairs 0))
+      (loop for (a . rest) on means do
+        (dolist (b rest)
+          (let ((dist (+ (abs (- (second a) (second b)))
+                         (abs (- (third a) (third b)))
+                         (abs (- (fourth a) (fourth b))))))
+            (when (> dist 5.0f0)
+              (incf distinct-pairs)))))
+      (check "All 6 built-in Lisp shaders compile and render distinct, non-uniform images in real Mesa GLES 3.2"
+        (and all-ok (>= distinct-pairs 12)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; 7. CPU-vs-GPU Pixel Parity on a Lisp Shader with Uniform Override
+  ;; -------------------------------------------------------------------------
+  (unwind-protect
+       (multiple-value-bind (prog ok err)
+           (sh:compile-shader-from-string
+            "(define-shader :test-cpu-gpu-parity
+               (:title \"Parity\" :kind :effect
+                :uniforms ((u-blue :float :default 0.35)))
+               (vec4 (.x uv) (.y uv) u-blue 1.0))")
+         (let* ((overrides '((:u-blue . 0.65f0)))
+                (cpu-buf (and ok (sh:render-to-octets prog 32 32 :uniforms overrides :format :rgba))))
+           (multiple-value-bind (gpu-buf gerr)
+               (and ok (egl:egl-render-shader-to-octets prog 32 32 :uniforms overrides :format :rgba))
+             (check "CPU fallback and Mesa GLES 3.2 GPU output match pixel-for-pixel within +-4/255"
+               (and ok (null err) cpu-buf gpu-buf (null gerr)
+                    (loop for (x y) in '((0 0) (31 0) (0 31) (31 31) (16 16))
+                          always (multiple-value-bind (cr cg cb ca) (rgba-pixel cpu-buf 32 x y)
+                                   (multiple-value-bind (gr gg gb ga) (rgba-pixel gpu-buf 32 x y)
+                                     (and (near-u8-p cr gr 4)
+                                          (near-u8-p cg gg 4)
+                                          (near-u8-p cb gb 4)
+                                          (= ca ga 255))))))))))
+    (sh:remove-shader :test-cpu-gpu-parity))
+
+  ;; -------------------------------------------------------------------------
+  ;; 8. Shutdown + Clean Lazy Re-Initialization
+  ;; -------------------------------------------------------------------------
+  (check "egl-shutdown and lazy re-init succeed cleanly"
+    (and (egl:egl-shutdown)
+         (egl:egl-available-p)
+         (egl:egl-shutdown)))
+
+  ;; -------------------------------------------------------------------------
+  ;; 9. Exported Docstring Audit
+  ;; -------------------------------------------------------------------------
+  (check "Every external symbol of #:GLISP.EGL carries a non-empty docstring"
+    (let ((pkg (find-package '#:glisp.egl))
+          (missing nil)
+          (count 0))
+      (do-external-symbols (s pkg)
+        (incf count)
+        (let ((doc (or (documentation s 'function)
+                       (documentation s 'variable)
+                       (documentation s 'type))))
+          (unless (and (stringp doc)
+                       (plusp (length (string-trim '(#\Space #\Tab #\Newline) doc))))
+            (push s missing))))
+      (when missing
+        (format t "  Missing docstrings: ~S~%" missing))
+      (and (plusp count) (null missing))))
+
+  (format t "~&Suite: ~D passed, ~D failed~%" *pass-count* *fail-count*)
+  (sb-ext:exit :code (if (zerop *fail-count*) 0 1)))
+
+(run-tests)
