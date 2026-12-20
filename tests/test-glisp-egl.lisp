@@ -345,6 +345,105 @@ void main() {
     (sh:remove-shader :test-cpu-gpu-parity))
 
   ;; -------------------------------------------------------------------------
+  ;; 7b. Real Mesa GLES 2.0 (#version 100 mediump), glTexSubImage2D, FBO ping-pong & texelFetch
+  ;; -------------------------------------------------------------------------
+  (check "All 6 built-in shaders compile and render under GLSL ES 1.00 (:version :es100 :precision :mediump)"
+    (let ((names '(:litho-archival :motif-woven-sheen :aurora-wave
+                   :cadr-blueprint :plasma-prism :litho-bevel-sheen)))
+      (every (lambda (name)
+               (multiple-value-bind (octets err)
+                   (egl:egl-render-shader-to-octets name 32 24 :time 1.0f0 :format :rgba
+                                                    :version :es100 :precision :mediump)
+                 (and octets (null err) (= (length octets) (* 32 24 4))
+                      (> (nth-value 0 (octets-stats octets 32 24)) 4))))
+             names)))
+
+  (let ((tex nil)
+        (prog nil))
+    (unwind-protect
+         (progn
+           (setf tex (egl:egl-create-texture 4 4 :filter :nearest))
+           (multiple-value-bind (p err)
+               (egl:egl-compile
+                (sh:compile-shader-glsl
+                 '((texel-fetch u-tex (ivec2 (int (* (.x uv) 4.0)) (int (* (.y uv) 4.0)))))
+                 :uniforms '((u-tex :sampler2d)) :premultiply nil))
+             (declare (ignore err))
+             (setf prog p))
+           (let ((frame1 (make-array (* 4 4 4) :element-type '(unsigned-byte 8) :initial-element 0))
+                 (frame2 (make-array (* 4 4 4) :element-type '(unsigned-byte 8) :initial-element 0)))
+             ;; Frame 1: pixel (2,1) = pure green (0,240,0,255)
+             (let ((o1 (* (+ (* 1 4) 2) 4)))
+               (setf (aref frame1 (+ o1 1)) 240 (aref frame1 (+ o1 3)) 255))
+             ;; Frame 2: pixel (2,1) = pure blue (0,0,220,255)
+             (let ((o2 (* (+ (* 1 4) 2) 4)))
+               (setf (aref frame2 (+ o2 2)) 220 (aref frame2 (+ o2 3)) 255))
+             (let* ((ok1 (and tex prog (egl:egl-update-octets tex frame1 4 4 :format :rgba)))
+                    (out1 (and ok1 (egl:egl-render-to-octets
+                                    prog 4 4
+                                    :uniforms (list (egl:normalize-uniform :u-tex :sampler2d tex))
+                                    :format :rgba)))
+                    (ok2 (and tex prog (egl:egl-update-octets tex frame2 4 4 :format :rgba)))
+                    (out2 (and ok2 (egl:egl-render-to-octets
+                                    prog 4 4
+                                    :uniforms (list (egl:normalize-uniform :u-tex :sampler2d tex))
+                                    :format :rgba))))
+               (check "egl-create-texture + glTexSubImage2D in-place update + GL_NEAREST + texelFetch match exact texels"
+                 (and ok1 ok2 out1 out2
+                      (multiple-value-bind (r g b a) (rgba-pixel out1 4 2 1)
+                        (and (= r 0) (near-u8-p g 240 2) (= b 0) (= a 255)))
+                      (multiple-value-bind (r g b a) (rgba-pixel out2 4 2 1)
+                        (and (= r 0) (= g 0) (near-u8-p b 220 2) (= a 255))))))))
+      (when tex (egl:egl-destroy-texture tex))
+      (when prog (egl:egl-destroy-program prog))))
+
+  ;; Multi-pass / ping-pong FBO feedback test (accumulates +0.25 red per pass: 3 passes -> ~0.75)
+  (let ((t-a nil) (t-b nil) (prog nil))
+    (unwind-protect
+         (progn
+           (setf t-a (egl:egl-target-create 16 16 :filter :nearest)
+                 t-b (egl:egl-target-create 16 16 :filter :nearest))
+           (multiple-value-bind (p err)
+               (egl:egl-compile
+                (sh:compile-shader-glsl
+                 '((let ((prev (sample u-prev uv)))
+                     (vec4 (min 1.0 (+ (.r prev) u-inc))
+                           (if u-flag 0.5 0.0)
+                           (/ (float (.x u-iv)) 10.0)
+                           1.0)))
+                 :uniforms '((u-prev :sampler2d) (u-inc :float) (u-flag :bool) (u-iv :ivec2))
+                 :premultiply nil))
+             (declare (ignore err))
+             (setf prog p))
+           (let* ((u1 (egl:normalize-uniform (list (list :u-prev :sampler2d (egl:egl-target-texture t-a))
+                                                   (list :u-inc :float 0.25f0)
+                                                   (list :u-flag :bool t)
+                                                   (list :u-iv :ivec2 #(4 0)))))
+                  (p1 (and prog t-a t-b (egl:egl-render-to-target prog t-b 0.0f0 1.0f0 :uniforms u1)))
+                  (u2 (egl:normalize-uniform (list (list :u-prev :sampler2d (egl:egl-target-texture t-b))
+                                                   (list :u-inc :float 0.25f0)
+                                                   (list :u-flag :bool t)
+                                                   (list :u-iv :ivec2 #(4 0)))))
+                  (p2 (and p1 (egl:egl-render-to-target prog t-a 0.0f0 1.0f0 :uniforms u2)))
+                  (u3 (egl:normalize-uniform (list (list :u-prev :sampler2d (egl:egl-target-texture t-a))
+                                                   (list :u-inc :float 0.25f0)
+                                                   (list :u-flag :bool t)
+                                                   (list :u-iv :ivec2 #(4 0)))))
+                  (p3 (and p2 (egl:egl-render-to-target prog t-b 0.0f0 1.0f0 :uniforms u3)))
+                  (out (and p3 (egl:egl-readback-target-octets t-b 16 16 :format :rgba))))
+             (check "Offscreen ping-pong FBO targets accumulate 3 passes + bind :bool and :ivec2 uniforms cleanly"
+               (and p1 p2 p3 out (egl:egl-gles3-p)
+                    (multiple-value-bind (r g b a) (rgba-pixel out 16 8 8)
+                      ;; 3 * 0.25 = 0.75 -> ~191, g=0.5 -> ~128, b=0.4 -> ~102, a=255
+                      (and (near-u8-p r 191 5)
+                           (near-u8-p g 128 4)
+                           (near-u8-p b 102 4)
+                           (= a 255)))))))
+      (when t-a (egl:egl-target-destroy t-a))
+      (when t-b (egl:egl-target-destroy t-b))
+      (when prog (egl:egl-destroy-program prog))))
+
+  ;; -------------------------------------------------------------------------
   ;; 8. Shutdown + Clean Lazy Re-Initialization
   ;; -------------------------------------------------------------------------
   (check "egl-shutdown and lazy re-init succeed cleanly"

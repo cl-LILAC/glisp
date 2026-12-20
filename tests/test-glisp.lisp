@@ -455,6 +455,128 @@
         (sb-alien:free-alien alien-hi))))
 
   ;; -------------------------------------------------------------------------
+  ;; 7b. Dual GLSL ES 1.00 / Precision, while/break/continue, texel-fetch, math
+  ;; -------------------------------------------------------------------------
+  (check "All 6 built-in shaders emit valid GLSL ES 1.00 (:version :es100 :precision :mediump) and cache cleanly"
+    (let ((names '(:litho-archival :motif-woven-sheen :aurora-wave
+                   :cadr-blueprint :plasma-prism :litho-bevel-sheen)))
+      (every (lambda (name)
+               (let* ((s1 (sh:shader-glsl-for name :version :es100 :precision :mediump))
+                      (s2 (sh:shader-glsl-for name :version :es100 :precision :mediump)))
+                 (and (eq s1 s2)
+                      (search "#version 100" s1)
+                      (search "precision mediump float;" s1)
+                      (search "varying vec2 v_uv;" s1)
+                      (search "gl_FragColor =" s1)
+                      (null (search "#version 300 es" s1)))))
+             names)))
+
+  (check "GLSL ES 1.00 emits texture2D and rejects ES 3.00-only constructs (texel-fetch, while, imod)"
+    (multiple-value-bind (es100-glsl)
+        (sh:compile-shader-glsl '((let ((c (sample u-tex uv)))
+                                    (vec4 (trunc (.x c)) (round (.y c)) (.z c) 1.0)))
+                                :uniforms '((u-tex :sampler2d))
+                                :version :es100 :precision :mediump)
+      (and (search "texture2D(u_tex," es100-glsl)
+           (search "gl_FragColor =" es100-glsl)
+           (search "sign(" es100-glsl)
+           (%signals-compile-error-p
+            (lambda ()
+              (sh:compile-shader-glsl '((texel-fetch u-tex (ivec2 0 0)))
+                                      :uniforms '((u-tex :sampler2d)) :version :es100)))
+           (%signals-compile-error-p
+            (lambda ()
+              (sh:compile-shader-glsl '((let ((i 0)) (while (< i 3) (setf i (+ i 1))) (vec4 1.0)))
+                                      :version :es100)))
+           (%signals-compile-error-p
+            (lambda ()
+              (sh:compile-shader-glsl '((vec4 (float (imod 5 3)) 0.0 0.0 1.0))
+                                      :version :es100))))))
+
+  (check "ES 3.00 while, break, continue, imod, radians/degrees, any/all, matrix ops match CPU evaluator"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(let ((i 0)
+                (acc 0.0)
+                (m (mat2 2.0 0.0 0.0 4.0)))
+            (while (< i 10)
+              (setf i (+ i 1))
+              (when (= (imod i 2) 0)
+                (continue))
+              (setf acc (+ acc 0.1))
+              (when (>= i 5)
+                (break)))
+            (let* ((d (determinant m))
+                   (inv (inverse m))
+                   (tr (transpose m))
+                   (deg (degrees (radians 90.0)))
+                   (flag (and (any (bvec2 nil t)) (all (bvec2 t t)))))
+              (vec4 acc
+                    (* d (.x (* inv (vec2 0.25 0.0))))
+                    (if flag (/ deg 180.0) 0.0)
+                    (clamp (.x (* tr (vec2 0.5 0.0))) 0.0 1.0))))"
+         :name :test-m1-es300)
+      (unwind-protect
+           (multiple-value-bind (r g b a) (sh:shader-eval-cpu prog 0.5 0.5 16 16)
+             ;; i=1 (+0.1), i=2 (cont), i=3 (+0.1), i=4 (cont), i=5 (+0.1, break) => acc = 0.3
+             ;; det=8, inv*vec2(0.25,0)=vec2(0.125,0) => d*0.125 = 1.0
+             ;; deg/180 = 0.5, tr*vec2(0.5,0) = 1.0
+             (and ok (null err)
+                  (search "while (" (sh:shader-glsl prog))
+                  (search "break;" (sh:shader-glsl prog))
+                  (search "continue;" (sh:shader-glsl prog))
+                  (search " % " (sh:shader-glsl prog))
+                  (search "determinant(" (sh:shader-glsl prog))
+                  (search "inverse(" (sh:shader-glsl prog))
+                  (search "transpose(" (sh:shader-glsl prog))
+                  (< (abs (- r 0.3f0)) 0.01f0)
+                  (< (abs (- g 1.0f0)) 0.01f0)
+                  (< (abs (- b 0.5f0)) 0.01f0)
+                  (< (abs (- a 1.0f0)) 0.01f0)))
+        (sh:remove-shader :test-m1-es300))))
+
+  (check "break/continue outside loops signal shader-compile-error"
+    (and (%signals-compile-error-p
+          (lambda () (sh:compile-shader-glsl '((progn (break) (vec4 1.0))))))
+         (%signals-compile-error-p
+          (lambda () (sh:compile-shader-glsl '((progn (continue) (vec4 1.0))))))))
+
+  (check "shader-sampler gives exact CPU tex-size, sample, and texel-fetch parity"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-m1-sampler
+            (:title \"Sampler\" :kind :effect
+             :uniforms ((u-tex :sampler2d)))
+            (let* ((sz (tex-size u-tex))
+                   (px (texel-fetch u-tex (ivec2 3 2)))
+                   (sm (texture-lod u-tex uv 0.0)))
+              (vec4 (/ (float (.x sz)) 160.0)
+                    (/ (float (.y sz)) 144.0)
+                    (.x px)
+                    (.y sm))))")
+      (unwind-protect
+           (let ((sampler (sh:make-shader-sampler
+                           :width 160 :height 144
+                           :fn (lambda (u v)
+                                 (declare (ignore u v))
+                                 (make-array 4 :element-type 'single-float
+                                               :initial-contents '(0.1f0 0.75f0 0.2f0 1.0f0)))
+                           :texel-fn (lambda (ix iy)
+                                       (make-array 4 :element-type 'single-float
+                                                     :initial-contents (list (if (and (= ix 3) (= iy 2)) 0.6f0 0.0f0)
+                                                                             0.0f0 0.0f0 1.0f0))))))
+             (multiple-value-bind (r g b a)
+                 (sh:shader-eval-cpu prog 0.5 0.5 16 16 0.0f0 1.0f0 (list (cons :u-tex sampler)))
+               (and ok (null err)
+                    (search "texelFetch(u_tex," (sh:shader-glsl prog))
+                    (search "textureLod(u_tex," (sh:shader-glsl prog))
+                    (< (abs (- r 1.0f0)) 0.01f0)
+                    (< (abs (- g 1.0f0)) 0.01f0)
+                    (< (abs (- b 0.6f0)) 0.01f0)
+                    (< (abs (- a 0.75f0)) 0.01f0))))
+        (sh:remove-shader :test-m1-sampler))))
+
+  ;; -------------------------------------------------------------------------
   ;; 8. Exported Docstring Audit
   ;; -------------------------------------------------------------------------
   (check "Every external symbol of #:GLISP carries a non-empty docstring"

@@ -22,6 +22,14 @@
    #:shader-uniform-max
    #:shader-uniform-step
    #:shader-uniform-doc
+   ;; CPU sampler descriptor struct & accessors
+   #:shader-sampler
+   #:make-shader-sampler
+   #:shader-sampler-p
+   #:shader-sampler-width
+   #:shader-sampler-height
+   #:shader-sampler-fn
+   #:shader-sampler-texel-fn
    ;; Shader program CLOS class & accessors
    #:shader-program
    #:shader-name
@@ -33,6 +41,7 @@
    #:shader-source-string
    #:shader-uniform-specs
    #:shader-glsl
+   #:shader-glsl-for
    #:shader-cpu-fn
    #:shader-revision
    #:shader-last-error
@@ -124,6 +133,22 @@
   (doc "" :type string)
   (body nil :type list))
 
+(defstruct (shader-sampler (:conc-name shader-sampler-))
+  "CPU fallback 2D texture sampler binding width, height, normalized UV evaluator FN (u v -> vec4),
+and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
+  (width 1 :type fixnum)
+  (height 1 :type fixnum)
+  (fn nil)
+  (texel-fn nil))
+
+(dolist (pair '((make-shader-sampler    . "Construct a CPU SHADER-SAMPLER descriptor for :SAMPLER2D uniforms.")
+                (shader-sampler-p       . "Return true if object is a SHADER-SAMPLER.")
+                (shader-sampler-width   . "Return the width in texels of a SHADER-SAMPLER.")
+                (shader-sampler-height  . "Return the height in texels of a SHADER-SAMPLER.")
+                (shader-sampler-fn      . "Return the normalized (u v -> vec4) sampling function of a SHADER-SAMPLER.")
+                (shader-sampler-texel-fn . "Return the optional integer (ix iy -> vec4) texel fetch function of a SHADER-SAMPLER.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
 (defclass shader-program ()
   ((name          :initarg :name          :initform nil :accessor shader-name)
    (title         :initarg :title         :initform ""  :accessor shader-title)
@@ -132,13 +157,15 @@
    (animated-p    :initarg :animated-p    :initform nil :accessor shader-animated-p)
    (source-form   :initarg :source-form   :initform nil :accessor shader-source-form)
    (source-string :initarg :source-string :initform ""  :accessor shader-source-string)
+   (body-forms    :initarg :body-forms    :initform nil :accessor %shader-body-forms)
    (uniform-specs :initarg :uniform-specs :initform nil :accessor shader-uniform-specs)
    (glsl          :initarg :glsl          :initform ""  :accessor shader-glsl)
+   (glsl-cache    :initarg :glsl-cache    :initform nil :accessor %shader-glsl-cache)
    (cpu-fn        :initarg :cpu-fn        :initform nil :accessor shader-cpu-fn)
    (revision      :initarg :revision      :initform 1   :accessor shader-revision)
    (last-error    :initarg :last-error    :initform nil :accessor shader-last-error)
    (faulted-p     :initarg :faulted-p     :initform nil :accessor shader-faulted-p))
-  (:documentation "Compiled glisp shader program holding active GLSL ES 3.00 source, compiled pure-CL CPU fallback function, uniform reflection metadata, and Fault Guard state."))
+  (:documentation "Compiled glisp shader program holding active GLSL ES 3.00 / ES 1.00 source, compiled pure-CL CPU fallback function, uniform reflection metadata, and Fault Guard state."))
 
 (dolist (pair '((shader-name          . "Return or set the keyword identifier of a SHADER-PROGRAM.")
                 (shader-title         . "Return or set the display title of a SHADER-PROGRAM.")
@@ -380,6 +407,14 @@
   (step 1 :type integer)
   (body nil :type list))
 
+(defstruct (ir-while (:include ir-node))
+  (test nil)
+  (body nil :type list))
+
+(defstruct (ir-break (:include ir-node)))
+
+(defstruct (ir-continue (:include ir-node)))
+
 (defstruct (ir-discard (:include ir-node)))
 
 (defstruct ir-fn-compiled
@@ -395,6 +430,9 @@
 
 (defstruct compile-ctx
   (uniforms nil :type list)                   ; list of shader-uniform-spec
+  (version :es300 :type keyword)              ; :es300 or :es100
+  (precision :highp :type keyword)            ; :highp, :mediump, or :lowp
+  (loop-depth 0 :type fixnum)                 ; nesting depth for break/continue validation
   (compiled-fns (make-hash-table :test #'eq)) ; key -> ir-fn-compiled
   (fn-order nil :type list)                   ; pushed in post-order; reverse -> topo order
   (fn-stack nil :type list)                   ; cycle detection stack of fn keys
@@ -742,6 +780,7 @@
 (defparameter *unary-float-builtins*
   '((:floor . "floor") (:ceil . "ceil") (:fract . "fract")
     (:trunc . "trunc") (:round . "round")
+    (:radians . "radians") (:degrees . "degrees")
     (:sin . "sin") (:cos . "cos") (:tan . "tan")
     (:asin . "asin") (:acos . "acos")
     (:sinh . "sinh") (:cosh . "cosh") (:tanh . "tanh")
@@ -749,6 +788,13 @@
     (:sqrt . "sqrt") (:inversesqrt . "inversesqrt")
     (:dfdx . "dFdx") (:dfdy . "dFdy") (:fwidth . "fwidth")
     (:normalize . "normalize")))
+
+(defparameter *es300-only-unary-builtins*
+  '(:sinh :cosh :tanh :dfdx :dfdy :fwidth))
+
+(defun %require-es300 (ctx form feature)
+  (when (eq (compile-ctx-version ctx) :es100)
+    (%compile-error form "~A requires GLSL ES 3.00 (:version :es300)" feature)))
 
 (defun %analyze-builtin (op args form env ctx)
   (let ((arg-irs (mapcar (lambda (a) (%analyze-form a env ctx t)) args)))
@@ -769,6 +815,8 @@
         ;; Standard unary float-gen builtins
         ((assoc op *unary-float-builtins*)
          (check-arity 1)
+         (when (member op *es300-only-unary-builtins*)
+           (%require-es300 ctx form op))
          (let ((ty (a-type 0)))
            (unless (%float-gen-type-p ty)
              (%compile-error form "Builtin ~S requires float or vec2/3/4, got ~S" op ty))
@@ -897,14 +945,74 @@
            (unless (and (%float-gen-type-p t0) (eq t0 t1) (eq t0 t2))
              (%compile-error form "FACEFORWARD requires 3 matching float/vec args, got ~S, ~S, ~S" t0 t1 t2))
            (make-ir-call :type t0 :kind :builtin :name :faceforward :glsl-name "faceforward" :args arg-irs)))
+        ;; imod / %: integer modulo (ES 3.00)
+        ((member op '(:imod :%))
+         (%require-es300 ctx form op)
+         (check-arity 2)
+         (let ((t0 (a-type 0)) (t1 (a-type 1)))
+           (unless (and (%int-gen-type-p t0) (or (eq t0 t1) (eq t1 :int)))
+             (%compile-error form "~S requires (int/ivec, matching-or-int), got ~S and ~S" op t0 t1))
+           (make-ir-call :type t0 :kind :builtin :name :imod :glsl-name "%" :args arg-irs)))
+        ;; any, all: (bvec2..4) -> :bool
+        ((member op '(:any :all))
+         (check-arity 1)
+         (unless (member (a-type 0) '(:bvec2 :bvec3 :bvec4))
+           (%compile-error form "~S requires :BVEC2, :BVEC3, or :BVEC4, got ~S" op (a-type 0)))
+         (make-ir-call :type :bool :kind :builtin :name op
+                       :glsl-name (string-downcase (symbol-name op)) :args arg-irs))
+        ;; transpose, inverse: (matN) -> matN (ES 3.00)
+        ((member op '(:transpose :inverse))
+         (%require-es300 ctx form op)
+         (check-arity 1)
+         (unless (%matrix-type-p (a-type 0))
+           (%compile-error form "~S requires :MAT2, :MAT3, or :MAT4, got ~S" op (a-type 0)))
+         (make-ir-call :type (a-type 0) :kind :builtin :name op
+                       :glsl-name (string-downcase (symbol-name op)) :args arg-irs))
+        ;; determinant: (matN) -> :float (ES 3.00)
+        ((eq op :determinant)
+         (%require-es300 ctx form :determinant)
+         (check-arity 1)
+         (unless (%matrix-type-p (a-type 0))
+           (%compile-error form "DETERMINANT requires :MAT2, :MAT3, or :MAT4, got ~S" (a-type 0)))
+         (make-ir-call :type :float :kind :builtin :name :determinant
+                       :glsl-name "determinant" :args arg-irs))
         ;; sample: (:sampler2d, :vec2) -> :vec4
         ((eq op :sample)
          (check-arity 2)
          (unless (and (eq (a-type 0) :sampler2d) (eq (a-type 1) :vec2))
            (%compile-error form "SAMPLE requires (:SAMPLER2D, :VEC2), got ~S and ~S" (a-type 0) (a-type 1)))
-         (make-ir-call :type :vec4 :kind :builtin :name :sample :glsl-name "texture" :args arg-irs))
-        ;; tex-size: (:sampler2d) -> :ivec2
+         (make-ir-call :type :vec4 :kind :builtin :name :sample
+                       :glsl-name (if (eq (compile-ctx-version ctx) :es100) "texture2D" "texture")
+                       :args arg-irs))
+        ;; texel-fetch: (:sampler2d, :ivec2 [, :int]) -> :vec4 (ES 3.00)
+        ((eq op :texel-fetch)
+         (%require-es300 ctx form :texel-fetch)
+         (unless (or (= (length arg-irs) 2) (= (length arg-irs) 3))
+           (%compile-error form "TEXEL-FETCH expects 2 or 3 arguments, got ~D" (length arg-irs)))
+         (unless (and (eq (a-type 0) :sampler2d) (eq (a-type 1) :ivec2))
+           (%compile-error form "TEXEL-FETCH requires (:SAMPLER2D, :IVEC2 [, :INT]), got ~S and ~S"
+                           (a-type 0) (a-type 1)))
+         (when (= (length arg-irs) 3)
+           (unless (eq (a-type 2) :int)
+             (%compile-error form "TEXEL-FETCH optional LOD must be :INT, got ~S" (a-type 2))))
+         (let ((full-args (if (= (length arg-irs) 3)
+                              arg-irs
+                              (list (first arg-irs) (second arg-irs)
+                                    (make-ir-lit :type :int :value 0)))))
+           (make-ir-call :type :vec4 :kind :builtin :name :texel-fetch
+                         :glsl-name "texelFetch" :args full-args)))
+        ;; texture-lod: (:sampler2d, :vec2, :float) -> :vec4 (ES 3.00)
+        ((eq op :texture-lod)
+         (%require-es300 ctx form :texture-lod)
+         (check-arity 3)
+         (unless (and (eq (a-type 0) :sampler2d) (eq (a-type 1) :vec2) (eq (a-type 2) :float))
+           (%compile-error form "TEXTURE-LOD requires (:SAMPLER2D, :VEC2, :FLOAT), got ~S, ~S, ~S"
+                           (a-type 0) (a-type 1) (a-type 2)))
+         (make-ir-call :type :vec4 :kind :builtin :name :texture-lod
+                       :glsl-name "textureLod" :args arg-irs))
+        ;; tex-size: (:sampler2d) -> :ivec2 (ES 3.00)
         ((eq op :tex-size)
+         (%require-es300 ctx form :tex-size)
          (check-arity 1)
          (unless (eq (a-type 0) :sampler2d)
            (%compile-error form "TEX-SIZE requires :SAMPLER2D, got ~S" (a-type 0)))
@@ -1203,7 +1311,11 @@
                      (inner-env (cons (make-env-binding :key vkey :glsl-name vglsl :type :int
                                                         :kind :local :writable-p nil)
                                       env))
-                     (body-ir (%analyze-body (rest args) inner-env ctx nil form))
+                     (body-ir (progn
+                                (incf (compile-ctx-loop-depth ctx))
+                                (unwind-protect
+                                     (%analyze-body (rest args) inner-env ctx nil form)
+                                  (decf (compile-ctx-loop-depth ctx)))))
                      (body-forms (if (ir-progn-p body-ir) (ir-progn-forms body-ir) (list body-ir))))
                 (make-ir-for :type :void :var-key vkey :var-glsl vglsl
                              :start 0 :end count :step 1 :body body-forms))))
@@ -1226,10 +1338,46 @@
                      (inner-env (cons (make-env-binding :key vkey :glsl-name vglsl :type :int
                                                         :kind :local :writable-p nil)
                                       env))
-                     (body-ir (%analyze-body (rest args) inner-env ctx nil form))
+                     (body-ir (progn
+                                (incf (compile-ctx-loop-depth ctx))
+                                (unwind-protect
+                                     (%analyze-body (rest args) inner-env ctx nil form)
+                                  (decf (compile-ctx-loop-depth ctx)))))
                      (body-forms (if (ir-progn-p body-ir) (ir-progn-forms body-ir) (list body-ir))))
                 (make-ir-for :type :void :var-key vkey :var-glsl vglsl
                              :start start :end end :step step :body body-forms))))
+           ((eq head :while)
+            (when value-needed-p
+              (%compile-error form "WHILE is a statement and cannot produce a value"))
+            (%require-es300 ctx form :while)
+            (when (null args)
+              (%compile-error form "WHILE requires a boolean condition and body"))
+            (let ((test-ir (%analyze-form (first args) env ctx t)))
+              (unless (eq (ir-node-type test-ir) :bool)
+                (%compile-error form "WHILE condition must be :BOOL, got ~S" (ir-node-type test-ir)))
+              (let* ((body-ir (progn
+                                (incf (compile-ctx-loop-depth ctx))
+                                (unwind-protect
+                                     (%analyze-body (rest args) env ctx nil form)
+                                  (decf (compile-ctx-loop-depth ctx)))))
+                     (body-forms (if (ir-progn-p body-ir) (ir-progn-forms body-ir) (list body-ir))))
+                (make-ir-while :type :void :test test-ir :body body-forms))))
+           ((eq head :break)
+            (when value-needed-p
+              (%compile-error form "BREAK is a statement and cannot produce a value"))
+            (unless (null args)
+              (%compile-error form "BREAK takes no arguments"))
+            (unless (plusp (compile-ctx-loop-depth ctx))
+              (%compile-error form "BREAK may only appear inside DOTIMES, FOR, or WHILE"))
+            (make-ir-break :type :void))
+           ((eq head :continue)
+            (when value-needed-p
+              (%compile-error form "CONTINUE is a statement and cannot produce a value"))
+            (unless (null args)
+              (%compile-error form "CONTINUE takes no arguments"))
+            (unless (plusp (compile-ctx-loop-depth ctx))
+              (%compile-error form "CONTINUE may only appear inside DOTIMES, FOR, or WHILE"))
+            (make-ir-continue :type :void))
            ((eq head :discard)
             (unless (null args)
               (%compile-error form "DISCARD takes no arguments"))
@@ -1421,10 +1569,20 @@
            (format nil "(~A).~A" base (ir-swizzle-components ir)))))
     (ir-call
      (let ((arg-strs (mapcar (lambda (a) (%emit-glsl-expr a ctx stream indent))
-                             (ir-call-args ir))))
-       (if (and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :tex-size))
-           (format nil "textureSize(~A, 0)" (first arg-strs))
-           (format nil "~A(~{~A~^, ~})" (ir-call-glsl-name ir) arg-strs))))
+                             (ir-call-args ir)))
+           (es100-p (eq (compile-ctx-version ctx) :es100)))
+       (cond
+         ((and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :tex-size))
+          (format nil "textureSize(~A, 0)" (first arg-strs)))
+         ((and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :imod))
+          (format nil "(~A % ~A)" (first arg-strs) (second arg-strs)))
+         ((and es100-p (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :trunc))
+          (let ((a (first arg-strs)))
+            (format nil "(sign(~A) * floor(abs(~A)))" a a)))
+         ((and es100-p (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :round))
+          (format nil "floor((~A) + 0.5)" (first arg-strs)))
+         (t
+          (format nil "~A(~{~A~^, ~})" (ir-call-glsl-name ir) arg-strs)))))
     (ir-let
      (dolist (b (ir-let-bindings ir))
        (destructuring-bind (vkey glsl-name ty init-ir) b
@@ -1510,6 +1668,23 @@
        (%write-indent stream indent)
        (format stream "}~%")
        ""))
+    (ir-while
+     (let ((test-str (%emit-glsl-expr (ir-while-test ir) ctx stream indent)))
+       (%write-indent stream indent)
+       (format stream "while (~A) {~%" test-str)
+       (dolist (bf (ir-while-body ir))
+         (%emit-glsl-stmt bf ctx stream (+ indent 2)))
+       (%write-indent stream indent)
+       (format stream "}~%")
+       ""))
+    (ir-break
+     (%write-indent stream indent)
+     (format stream "break;~%")
+     "")
+    (ir-continue
+     (%write-indent stream indent)
+     (format stream "continue;~%")
+     "")
     (ir-discard
      (%write-indent stream indent)
      (format stream "discard;~%")
@@ -1517,7 +1692,7 @@
 
 (defun %emit-glsl-stmt (ir ctx stream indent)
   (typecase ir
-    ((or ir-let ir-progn ir-set ir-if ir-for ir-discard)
+    ((or ir-let ir-progn ir-set ir-if ir-for ir-while ir-break ir-continue ir-discard)
      (%emit-glsl-expr ir ctx stream indent))
     (t
      (let ((expr (%emit-glsl-expr ir ctx stream indent)))
@@ -1525,47 +1700,63 @@
          (%write-indent stream indent)
          (format stream "~A;~%" expr))))))
 
+(defun %precision-glsl-name (prec)
+  (ecase prec
+    (:highp "highp")
+    (:mediump "mediump")
+    (:lowp "lowp")))
+
 (defun %emit-glsl-program (root-ir ctx uniform-specs &key (premultiply t))
-  (with-output-to-string (s)
-    (format s "#version 300 es~%")
-    (format s "precision highp float;~%")
-    (format s "precision highp int;~%~%")
-    (format s "in vec2 v_uv;~%")
-    (format s "out vec4 fragColor;~%~%")
-    (format s "uniform vec2 u_resolution;~%")
-    (format s "uniform float u_time;~%")
-    (format s "uniform float u_scale;~%")
-    (format s "uniform vec4 u_mouse;~%")
-    (dolist (u uniform-specs)
-      (format s "uniform ~A ~A;~%"
-              (%type-glsl-name (shader-uniform-type u))
-              (shader-uniform-glsl-name u)))
-    (format s "~%")
-    ;; Helper functions in topological order
-    (dolist (fn-ir (reverse (compile-ctx-fn-order ctx)))
-      (format s "~A ~A("
-              (%type-glsl-name (ir-fn-compiled-return-type fn-ir))
-              (ir-fn-compiled-glsl-name fn-ir))
-      (loop for tail on (ir-fn-compiled-params fn-ir) do
-        (destructuring-bind (pkey pglsl pty) (car tail)
-          (declare (ignore pkey))
-          (format s "~A ~A~@[, ~]" (%type-glsl-name pty) pglsl (not (null (cdr tail))))))
-      (format s ") {~%")
-      (if (eq (ir-fn-compiled-return-type fn-ir) :void)
-          (%emit-glsl-stmt (ir-fn-compiled-body-ir fn-ir) ctx s 2)
-          (let ((res (%emit-glsl-expr (ir-fn-compiled-body-ir fn-ir) ctx s 2)))
-            (format s "  return ~A;~%" res)))
-      (format s "}~%~%"))
-    ;; Main fragment entry point
-    (format s "void main() {~%")
-    (format s "  vec2 uv = v_uv;~%")
-    (format s "  vec2 frag_coord = uv * u_resolution;~%")
-    (let ((res (%emit-glsl-expr root-ir ctx s 2)))
-      (format s "  vec4 _glisp_out = clamp((~A), 0.0, 1.0);~%" res)
-      (if premultiply
-          (format s "  fragColor = vec4(_glisp_out.rgb * _glisp_out.a, _glisp_out.a);~%")
-          (format s "  fragColor = _glisp_out;~%")))
-    (format s "}~%")))
+  (let* ((es100-p (eq (compile-ctx-version ctx) :es100))
+         (prec (%precision-glsl-name (compile-ctx-precision ctx)))
+         (out-var (if es100-p "gl_FragColor" "fragColor")))
+    (with-output-to-string (s)
+      (if es100-p
+          (progn
+            (format s "#version 100~%")
+            (format s "precision ~A float;~%" prec)
+            (format s "precision ~A int;~%~%" prec)
+            (format s "varying vec2 v_uv;~%~%"))
+          (progn
+            (format s "#version 300 es~%")
+            (format s "precision ~A float;~%" prec)
+            (format s "precision ~A int;~%~%" prec)
+            (format s "in vec2 v_uv;~%")
+            (format s "out vec4 fragColor;~%~%")))
+      (format s "uniform vec2 u_resolution;~%")
+      (format s "uniform float u_time;~%")
+      (format s "uniform float u_scale;~%")
+      (format s "uniform vec4 u_mouse;~%")
+      (dolist (u uniform-specs)
+        (format s "uniform ~A ~A;~%"
+                (%type-glsl-name (shader-uniform-type u))
+                (shader-uniform-glsl-name u)))
+      (format s "~%")
+      ;; Helper functions in topological order
+      (dolist (fn-ir (reverse (compile-ctx-fn-order ctx)))
+        (format s "~A ~A("
+                (%type-glsl-name (ir-fn-compiled-return-type fn-ir))
+                (ir-fn-compiled-glsl-name fn-ir))
+        (loop for tail on (ir-fn-compiled-params fn-ir) do
+          (destructuring-bind (pkey pglsl pty) (car tail)
+            (declare (ignore pkey))
+            (format s "~A ~A~@[, ~]" (%type-glsl-name pty) pglsl (not (null (cdr tail))))))
+        (format s ") {~%")
+        (if (eq (ir-fn-compiled-return-type fn-ir) :void)
+            (%emit-glsl-stmt (ir-fn-compiled-body-ir fn-ir) ctx s 2)
+            (let ((res (%emit-glsl-expr (ir-fn-compiled-body-ir fn-ir) ctx s 2)))
+              (format s "  return ~A;~%" res)))
+        (format s "}~%~%"))
+      ;; Main fragment entry point
+      (format s "void main() {~%")
+      (format s "  vec2 uv = v_uv;~%")
+      (format s "  vec2 frag_coord = uv * u_resolution;~%")
+      (let ((res (%emit-glsl-expr root-ir ctx s 2)))
+        (format s "  vec4 _glisp_out = clamp((~A), 0.0, 1.0);~%" res)
+        (if premultiply
+            (format s "  ~A = vec4(_glisp_out.rgb * _glisp_out.a, _glisp_out.a);~%" out-var)
+            (format s "  ~A = _glisp_out;~%" out-var)))
+      (format s "}~%"))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 11. Pure-CL CPU Fallback Runtime & Compiled Evaluator
@@ -1972,17 +2163,133 @@
       (:cross (%cpu-cross (first args) (second args)))
       (:normalize (%cpu-normalize (first args)))
       (:reflect (%cpu-reflect (first args) (second args)))
+      (:radians (%cpu-vec-unary (lambda (x) (* (%f x) #.(float (/ pi 180.0d0) 1.0f0))) (first args) nil))
+      (:degrees (%cpu-vec-unary (lambda (x) (* (%f x) #.(float (/ 180.0d0 pi) 1.0f0))) (first args) nil))
+      (:imod (%cpu-vec-binary (lambda (a b) (if (zerop b) 0 (rem a b))) (first args) (second args) t))
+      (:any (and (some #'identity (first args)) t))
+      (:all (and (every #'identity (first args)) t))
+      (:transpose
+       (let* ((m (first args))
+              (dim (isqrt (length m)))
+              (out (make-array (* dim dim) :element-type 'single-float :initial-element 0.0f0)))
+         (dotimes (c dim out)
+           (dotimes (r dim)
+             (setf (aref out (+ (* r dim) c)) (aref m (+ (* c dim) r)))))))
+      (:determinant
+       (let* ((m (first args))
+              (len (length m)))
+         (ecase len
+           (4 (- (* (aref m 0) (aref m 3)) (* (aref m 2) (aref m 1))))
+           (9 (let ((a (aref m 0)) (b (aref m 3)) (c (aref m 6))
+                    (d (aref m 1)) (e (aref m 4)) (f (aref m 7))
+                    (g (aref m 2)) (h (aref m 5)) (i (aref m 8)))
+                (+ (* a (- (* e i) (* f h)))
+                   (- (* b (- (* d i) (* f g))))
+                   (* c (- (* d h) (* e g))))))
+           (16 ;; 4x4 cofactor expansion along row 0
+            (flet ((det3 (m00 m01 m02 m10 m11 m12 m20 m21 m22)
+                     (+ (* m00 (- (* m11 m22) (* m12 m21)))
+                        (- (* m01 (- (* m10 m22) (* m12 m20))))
+                        (* m02 (- (* m10 m21) (* m11 m20))))))
+              (let ((c0 (det3 (aref m 5) (aref m 9) (aref m 13)
+                              (aref m 6) (aref m 10) (aref m 14)
+                              (aref m 7) (aref m 11) (aref m 15)))
+                    (c1 (det3 (aref m 1) (aref m 9) (aref m 13)
+                              (aref m 2) (aref m 10) (aref m 14)
+                              (aref m 3) (aref m 11) (aref m 15)))
+                    (c2 (det3 (aref m 1) (aref m 5) (aref m 13)
+                              (aref m 2) (aref m 6) (aref m 14)
+                              (aref m 3) (aref m 7) (aref m 15)))
+                    (c3 (det3 (aref m 1) (aref m 5) (aref m 9)
+                              (aref m 2) (aref m 6) (aref m 10)
+                              (aref m 3) (aref m 7) (aref m 11))))
+                (+ (* (aref m 0) c0) (- (* (aref m 4) c1))
+                   (* (aref m 8) c2) (- (* (aref m 12) c3)))))))))
+      (:inverse
+       (let* ((m (first args))
+              (len (length m)))
+         (ecase len
+           (4 (let* ((det (- (* (aref m 0) (aref m 3)) (* (aref m 2) (aref m 1))))
+                     (inv (if (< (abs det) 1.0f-12) 0.0f0 (/ 1.0f0 det)))
+                     (out (make-array 4 :element-type 'single-float)))
+                (setf (aref out 0) (* (aref m 3) inv)
+                      (aref out 1) (* (- (aref m 1)) inv)
+                      (aref out 2) (* (- (aref m 2)) inv)
+                      (aref out 3) (* (aref m 0) inv))
+                out))
+           (9 (let* ((a (aref m 0)) (b (aref m 3)) (c (aref m 6))
+                     (d (aref m 1)) (e (aref m 4)) (f (aref m 7))
+                     (g (aref m 2)) (h (aref m 5)) (i (aref m 8))
+                     (c00 (- (* e i) (* f h))) (c01 (- (- (* d i) (* f g)))) (c02 (- (* d h) (* e g)))
+                     (c10 (- (- (* b i) (* c h)))) (c11 (- (* a i) (* c g))) (c12 (- (- (* a h) (* b g))))
+                     (c20 (- (* b f) (* c e))) (c21 (- (- (* a f) (* c d)))) (c22 (- (* a e) (* b d)))
+                     (det (+ (* a c00) (* b c01) (* c c02)))
+                     (inv (if (< (abs det) 1.0f-12) 0.0f0 (/ 1.0f0 det)))
+                     (out (make-array 9 :element-type 'single-float)))
+                (setf (aref out 0) (* c00 inv) (aref out 3) (* c10 inv) (aref out 6) (* c20 inv)
+                      (aref out 1) (* c01 inv) (aref out 4) (* c11 inv) (aref out 7) (* c21 inv)
+                      (aref out 2) (* c02 inv) (aref out 5) (* c12 inv) (aref out 8) (* c22 inv))
+                out))
+           (16 ;; Gauss-Jordan 4x4 inverse
+            (let ((a (make-array '(4 8) :element-type 'single-float :initial-element 0.0f0)))
+              (dotimes (r 4)
+                (dotimes (c 4)
+                  (setf (aref a r c) (aref m (+ (* c 4) r))))
+                (setf (aref a r (+ r 4)) 1.0f0))
+              (dotimes (p 4)
+                (let ((piv (aref a p p)))
+                  (when (> (abs piv) 1.0f-12)
+                    (let ((invp (/ 1.0f0 piv)))
+                      (dotimes (c 8) (setf (aref a p c) (* (aref a p c) invp)))
+                      (dotimes (r 4)
+                        (unless (= r p)
+                          (let ((f (aref a r p)))
+                            (dotimes (c 8)
+                              (decf (aref a r c) (* f (aref a p c)))))))))))
+              (let ((out (make-array 16 :element-type 'single-float)))
+                (dotimes (c 4 out)
+                  (dotimes (r 4)
+                    (setf (aref out (+ (* c 4) r)) (aref a r (+ c 4)))))))))))
       (:refract (%cpu-refract (first args) (second args) (third args)))
       (:faceforward (%cpu-faceforward (first args) (second args) (third args)))
-      (:sample
+      ((:sample :texture-lod)
        (let ((sampler (first args))
              (uv (second args)))
-         (if (functionp sampler)
-             (funcall sampler (aref uv 0) (aref uv 1))
-             (%v4 0.0f0 0.0f0 0.0f0 1.0f0))))
+         (cond
+           ((shader-sampler-p sampler)
+            (let ((fn (shader-sampler-fn sampler)))
+              (if (functionp fn)
+                  (funcall fn (aref uv 0) (aref uv 1))
+                  (%v4 0.0f0 0.0f0 0.0f0 1.0f0))))
+           ((functionp sampler)
+            (funcall sampler (aref uv 0) (aref uv 1)))
+           (t (%v4 0.0f0 0.0f0 0.0f0 1.0f0)))))
+      (:texel-fetch
+       (let ((sampler (first args))
+             (iv (second args)))
+         (cond
+           ((shader-sampler-p sampler)
+            (let ((tfn (shader-sampler-texel-fn sampler))
+                  (fn (shader-sampler-fn sampler))
+                  (ix (aref iv 0))
+                  (iy (aref iv 1)))
+              (cond
+                ((functionp tfn) (funcall tfn ix iy))
+                ((functionp fn)
+                 (funcall fn
+                          (/ (+ (float ix 1.0f0) 0.5f0) (float (max 1 (shader-sampler-width sampler)) 1.0f0))
+                          (/ (+ (float iy 1.0f0) 0.5f0) (float (max 1 (shader-sampler-height sampler)) 1.0f0))))
+                (t (%v4 0.0f0 0.0f0 0.0f0 1.0f0)))))
+           ((functionp sampler)
+            (funcall sampler (float (aref iv 0) 1.0f0) (float (aref iv 1) 1.0f0)))
+           (t (%v4 0.0f0 0.0f0 0.0f0 1.0f0)))))
       (:tex-size
-       (let ((a (make-array 2 :element-type 'fixnum)))
-         (setf (aref a 0) 1 (aref a 1) 1)
+       (let ((sampler (first args))
+             (a (make-array 2 :element-type 'fixnum)))
+         (if (shader-sampler-p sampler)
+             (setf (aref a 0) (shader-sampler-width sampler)
+                   (aref a 1) (shader-sampler-height sampler))
+             (setf (aref a 0) 1 (aref a 1) 1))
          a))
       (otherwise (error "Unhandled CPU shader builtin ~S" name)))))
 
@@ -1996,6 +2303,9 @@
     (if cell
         (%coerce-uniform-value ty (cdr cell))
         (%copy-if-vec default))))
+
+(defvar *cl-loop-break-stack* nil)
+(defvar *cl-loop-continue-stack* nil)
 
 (defun %ir->cl (ir var-map fn-map)
   "Translate typed shader IR node into a fast Common Lisp form for SBCL compilation."
@@ -2126,16 +2436,38 @@
            `(if ,test ,then ,else)
            `(when ,test ,then))))
     (ir-for
-     (let ((sym (gensym (string-upcase (ir-for-var-glsl ir))))
-           (s (ir-for-start ir))
-           (e (ir-for-end ir))
-           (st (ir-for-step ir)))
+     (let* ((sym (gensym (string-upcase (ir-for-var-glsl ir))))
+            (brk (gensym "FOR-BRK"))
+            (cnt (gensym "FOR-CNT"))
+            (s (ir-for-start ir))
+            (e (ir-for-end ir))
+            (st (ir-for-step ir)))
        (setf (gethash (ir-for-var-glsl ir) var-map) sym)
-       (if (plusp st)
-           `(loop for ,sym fixnum from ,s below ,e by ,st
-                  do (progn ,@(mapcar (lambda (bf) (%ir->cl bf var-map fn-map)) (ir-for-body ir))))
-           `(loop for ,sym fixnum downfrom ,s above ,e by ,(- st)
-                  do (progn ,@(mapcar (lambda (bf) (%ir->cl bf var-map fn-map)) (ir-for-body ir)))))))
+       (let ((*cl-loop-break-stack* (cons brk *cl-loop-break-stack*))
+             (*cl-loop-continue-stack* (cons cnt *cl-loop-continue-stack*)))
+         (let ((body-forms (mapcar (lambda (bf) (%ir->cl bf var-map fn-map)) (ir-for-body ir))))
+           `(block ,brk
+              ,(if (plusp st)
+                   `(loop for ,sym fixnum from ,s below ,e by ,st
+                          do (block ,cnt ,@body-forms))
+                   `(loop for ,sym fixnum downfrom ,s above ,e by ,(- st)
+                          do (block ,cnt ,@body-forms))))))))
+    (ir-while
+     (let* ((brk (gensym "WHILE-BRK"))
+            (cnt (gensym "WHILE-CNT"))
+            (guard (gensym "WHILE-GUARD"))
+            (test (%ir->cl (ir-while-test ir) var-map fn-map)))
+       (let ((*cl-loop-break-stack* (cons brk *cl-loop-break-stack*))
+             (*cl-loop-continue-stack* (cons cnt *cl-loop-continue-stack*)))
+         (let ((body-forms (mapcar (lambda (bf) (%ir->cl bf var-map fn-map)) (ir-while-body ir))))
+           `(block ,brk
+              (loop for ,guard fixnum below 10000
+                    while ,test
+                    do (block ,cnt ,@body-forms)))))))
+    (ir-break
+     `(return-from ,(first *cl-loop-break-stack*) nil))
+    (ir-continue
+     `(return-from ,(first *cl-loop-continue-stack*) nil))
     (ir-discard
      '(return-from %glisp-shader-frag (values 0.0f0 0.0f0 0.0f0 0.0f0)))))
 
@@ -2235,13 +2567,15 @@
 (defun %known-dsl-head-p (sym)
   (let ((k (%sym-key sym)))
     (or (member k '(:progn :let :let* :setf :setq :if :when :unless :cond
-                    :dotimes :for :discard :not :and :or :+ :- :* :/
+                    :dotimes :for :while :break :continue :discard
+                    :not :and :or :+ :- :* :/
                     := :/= :< :<= :> :>= :swizzle
                     :float :int :bool :vec2 :vec3 :vec4 :ivec2 :ivec3 :ivec4
                     :bvec2 :bvec3 :bvec4 :mat2 :mat3 :mat4
-                    :abs :sign :atan :min :max :mod :pow :step :clamp :mix
+                    :abs :sign :atan :min :max :mod :imod :% :pow :step :clamp :mix
                     :smoothstep :length :distance :dot :cross :reflect :refract
-                    :faceforward :sample :tex-size))
+                    :faceforward :any :all :transpose :inverse :determinant
+                    :sample :texel-fetch :texture-lod :tex-size))
         (assoc k *unary-float-builtins*)
         (%swizzle-head-string sym)
         (gethash k *shader-functions*)
@@ -2257,13 +2591,19 @@
     ((listp body-forms) body-forms)
     (t (list body-forms))))
 
-(defun compile-shader-glsl (body-forms &key uniforms (premultiply t))
-  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS specs) into GLSL ES 3.00.
-When PREMULTIPLY is true (default), fragColor outputs premultiplied alpha; when NIL, straight RGBA.
+(defun compile-shader-glsl (body-forms &key uniforms (premultiply t) (version :es300) (precision :highp))
+  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS specs) into GLSL ES.
+VERSION may be :ES300 (#version 300 es, default) or :ES100 (#version 100 / GLES 2.0).
+PRECISION may be :HIGHP (default), :MEDIUMP, or :LOWP.
+When PREMULTIPLY is true (default), output writes premultiplied alpha; when NIL, straight RGBA.
 Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-PAIR is (CONS ROOT-IR CTX)."
+  (unless (member version '(:es300 :es100))
+    (%compile-error version "Unsupported GLSL target version ~S (expected :ES300 or :ES100)" version))
+  (unless (member precision '(:highp :mediump :lowp))
+    (%compile-error precision "Unsupported GLSL precision ~S (expected :HIGHP, :MEDIUMP, or :LOWP)" precision))
   (let* ((forms (%normalize-body-forms body-forms))
          (u-specs (mapcar #'%parse-uniform-spec uniforms))
-         (ctx (make-compile-ctx :uniforms u-specs))
+         (ctx (make-compile-ctx :uniforms u-specs :version version :precision precision))
          (env (%make-base-env u-specs :include-frag-inputs t)))
     ;; Reserve built-in variable names in main() so user locals never shadow them in GLSL
     (dolist (reserved '("uv" "frag_coord" "u_resolution" "u_time" "u_scale" "u_mouse"))
@@ -2276,6 +2616,32 @@ Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-
                         (ir-node-type root-ir)))
       (let ((glsl (%emit-glsl-program root-ir ctx u-specs :premultiply premultiply)))
         (values glsl u-specs (cons root-ir ctx))))))
+
+(defun shader-glsl-for (shader &key (version :es300) (precision :highp) (premultiply t))
+  "Return cached GLSL source for registered SHADER targeting VERSION (:ES300 or :ES100),
+PRECISION (:HIGHP, :MEDIUMP, or :LOWP), and PREMULTIPLY (T or NIL).
+Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previously cached variant."
+  (let ((prog (find-shader shader)))
+    (unless prog
+      (error "Unknown shader ~S" shader))
+    (when (and (eq version :es300) (eq precision :highp) premultiply)
+      (return-from shader-glsl-for (shader-glsl prog)))
+    (let ((cache (%shader-glsl-cache prog)))
+      (dolist (entry cache)
+        (let ((k (car entry)))
+          (when (and (eq (first k) version)
+                     (eq (second k) precision)
+                     (eq (third k) (not (null premultiply))))
+            (return-from shader-glsl-for (cdr entry)))))
+      (multiple-value-bind (glsl)
+          (compile-shader-glsl (%shader-body-forms prog)
+                               :uniforms (shader-uniform-specs prog)
+                               :premultiply (not (null premultiply))
+                               :version version
+                               :precision precision)
+        (push (cons (list version precision (not (null premultiply))) glsl)
+              (%shader-glsl-cache prog))
+        glsl))))
 
 (defun %format-shader-source (form)
   (with-standard-io-syntax
@@ -2320,8 +2686,10 @@ Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-
                     (shader-animated-p existing) animated-p
                     (shader-source-form existing) src-form
                     (shader-source-string existing) src-str
+                    (%shader-body-forms existing) body-forms
                     (shader-uniform-specs existing) u-specs
                     (shader-glsl existing) glsl
+                    (%shader-glsl-cache existing) nil
                     (shader-cpu-fn existing) cpu-fn
                     (shader-last-error existing) nil
                     (shader-faulted-p existing) nil)
@@ -2335,8 +2703,10 @@ Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-
                                        :animated-p animated-p
                                        :source-form src-form
                                        :source-string src-str
+                                       :body-forms body-forms
                                        :uniform-specs u-specs
                                        :glsl glsl
+                                       :glsl-cache nil
                                        :cpu-fn cpu-fn
                                        :revision 1
                                        :last-error nil
