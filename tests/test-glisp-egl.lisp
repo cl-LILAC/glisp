@@ -415,6 +415,10 @@ void main() {
                  :premultiply nil))
              (declare (ignore err))
              (setf prog p))
+           (check "Offscreen readback requires the exact target dimensions"
+                  (and t-a
+                       (null (egl:egl-readback-target-octets t-a 17 16))
+                       (null (egl:egl-readback-target-octets t-a 16 17 :format :bgra))))
            (let* ((u1 (egl:normalize-uniform (list (list :u-prev :sampler2d (egl:egl-target-texture t-a))
                                                    (list :u-inc :float 0.25f0)
                                                    (list :u-flag :bool t)

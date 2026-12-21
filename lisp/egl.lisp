@@ -308,6 +308,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
 (defvar *egl-lib-rejected* nil)
 (defvar *egl-last-error* nil)
 (defvar *egl-ctx* nil)
+;; Keep dimensions for Lisp-owned targets under the same lock as the context.
+(defvar *egl-target-sizes* (make-hash-table :test #'eql))
 
 (defvar *addr-egl-create* nil)
 (defvar *addr-egl-destroy* nil)
@@ -688,12 +690,15 @@ Returns a positive TARGET-ID for EGL-RENDER-TO-TARGET / EGL-TARGET-TEXTURE, or N
                                       ((sb-alien:unsigned 32) width)
                                       ((sb-alien:unsigned 32) height)
                                       ((sb-alien:unsigned 32) fcode))))
-              (when (plusp tid) tid))))))))
+              (when (plusp tid)
+                (setf (gethash tid *egl-target-sizes*) (cons width height))
+                tid))))))))
 
 (defun egl-target-destroy (target-id)
   "Destroy an offscreen FBO render target TARGET-ID and its backing texture."
   (when (and (integerp target-id) (plusp target-id))
     (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+      (remhash target-id *egl-target-sizes*)
       (when (and *egl-ctx* *addr-egl-target-destroy*)
         (%foreign-call *addr-egl-target-destroy* sb-alien:void
                        (sb-sys:system-area-pointer *egl-ctx*)
@@ -754,15 +759,18 @@ Returns T on success or NIL on failure."
 (defun egl-readback-target-octets (target-id width height &key (format :rgba))
   "Read pixels back from offscreen FBO target TARGET-ID (of WIDTH x HEIGHT) into
 a freshly allocated (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*)) of WIDTH * HEIGHT * 4 bytes.
-FORMAT may be :RGBA (default) or :BGRA-PREMUL. Returns the byte vector or NIL."
+FORMAT may be :RGBA (default) or :BGRA-PREMUL. Returns NIL on failure, including
+an unknown target or dimensions that differ from those passed to EGL-TARGET-CREATE."
   (ecase format (:rgba t) (:bgra-premul t) (:bgra t))
-  (when (and (integerp target-id) (plusp target-id)
-             (integerp width) (plusp width)
-             (integerp height) (plusp height))
-    (let ((buf (make-array (* width height 4) :element-type '(unsigned-byte 8) :initial-element 0)))
-      (sb-sys:with-pinned-objects (buf)
-        (when (egl-readback-target-sap target-id (sb-sys:vector-sap buf) (* width 4) :format format)
-          buf)))))
+  ;; The shim writes all rows of the target. Check before allocating, and
+  ;; exclude destruction or reuse of the ID until the readback finishes.
+  (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+    (let ((size (gethash target-id *egl-target-sizes*)))
+      (when (and size (eql width (car size)) (eql height (cdr size)))
+        (let ((buf (make-array (* width height 4) :element-type '(unsigned-byte 8) :initial-element 0)))
+          (sb-sys:with-pinned-objects (buf)
+            (when (egl-readback-target-sap target-id (sb-sys:vector-sap buf) (* width 4) :format format)
+              buf)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Single-Pass Convenience Rendering
@@ -910,5 +918,6 @@ fresh context."
     (when (and *egl-ctx* *addr-egl-destroy*)
       (%foreign-call *addr-egl-destroy* sb-alien:void
                      (sb-sys:system-area-pointer *egl-ctx*))
-      (setf *egl-ctx* nil)))
+      (setf *egl-ctx* nil))
+    (clrhash *egl-target-sizes*))
   t)
