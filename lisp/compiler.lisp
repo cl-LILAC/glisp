@@ -1723,6 +1723,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
             (format s "precision ~A int;~%~%" prec)
             (format s "in vec2 v_uv;~%")
             (format s "out vec4 fragColor;~%~%")))
+      ;; A float precision declaration does not apply to sampler results.
+      ;; Preserve the requested precision when decoding packed texture data.
+      (when (find :sampler2d uniform-specs :key #'shader-uniform-type)
+        (format s "precision ~A sampler2D;~%~%" prec))
       (format s "uniform vec2 u_resolution;~%")
       (format s "uniform float u_time;~%")
       (format s "uniform float u_scale;~%")

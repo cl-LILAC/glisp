@@ -166,6 +166,7 @@
          :uniforms '((u-tex :sampler2d)))
       (and (= (length specs) 1)
            (search "uniform sampler2D u_tex;" glsl)
+           (search "precision highp sampler2D;" glsl)
            (search "texture(u_tex," glsl)
            (search "textureSize(u_tex, 0)" glsl)
            (search ".zyx" glsl)
@@ -477,7 +478,8 @@
                                     (vec4 (trunc (.x c)) (round (.y c)) (.z c) 1.0)))
                                 :uniforms '((u-tex :sampler2d))
                                 :version :es100 :precision :mediump)
-      (and (search "texture2D(u_tex," es100-glsl)
+      (and (search "precision mediump sampler2D;" es100-glsl)
+           (search "texture2D(u_tex," es100-glsl)
            (search "gl_FragColor =" es100-glsl)
            (search "sign(" es100-glsl)
            (%signals-compile-error-p
