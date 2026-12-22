@@ -358,6 +358,29 @@ void main() {
                       (> (nth-value 0 (octets-stats octets 32 24)) 4))))
              names)))
 
+  (check "Highp sampler preserves the low byte of a two-channel position"
+    ;; Adjacent texels vary the coarse byte. A reduced-precision texture
+    ;; lookup can lose fractional bits even in otherwise highp arithmetic.
+    (let ((data (make-array (* 255 4) :element-type '(unsigned-byte 8) :initial-element 127))
+          (tex nil) (prog nil))
+      (dotimes (x 255) (setf (aref data (* x 4)) x))
+      (unwind-protect
+           (progn
+             (setf tex (egl:egl-upload-octets data 255 1 :filter :nearest)
+                   prog (egl:egl-compile
+                         (sh:compile-shader-glsl
+                          '((let* ((p (texel-fetch u-data (ivec2 (int (.x frag-coord)) 0)))
+                                   (pos (+ (.r p) (/ (.g p) 255.0))))
+                              (vec4 (fract (* pos 255.0)) 0.0 0.0 1.0)))
+                          :uniforms '((u-data :sampler2d)))))
+             (let ((out (and prog tex (egl:egl-render-to-octets
+                                       prog 255 1 :format :rgba
+                                       :uniforms (list (egl:normalize-uniform :u-data :sampler2d tex))))))
+               (and out (loop for offset from 0 below (length out) by 4
+                              always (near-u8-p (aref out offset) 127 1)))))
+        (when tex (egl:egl-destroy-texture tex))
+        (when prog (egl:egl-destroy-program prog)))))
+
   (let ((tex nil)
         (prog nil))
     (unwind-protect
