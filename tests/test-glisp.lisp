@@ -86,6 +86,19 @@
       (and (stringp (sh:shader-error-message c))
            (plusp (length (sh:shader-error-message c)))))))
 
+(defun scalar-draw-bytes (sap)
+  ;; Pass a pre-existing buffer, as the desktop does. Converting a Lisp
+  ;; vector to a boxed SAP at every call would measure the test harness too.
+  (flet ((draw () (sh:render-to-sap :scalar-grid sap 8 8 32 :uniforms '((:u-gain . 0.1))))
+         (bytes ()
+           (when (fboundp 'sb-vm::close-thread-alloc-region)
+             (sb-vm::close-thread-alloc-region))
+           (sb-ext:get-bytes-consed)))
+    (draw)
+    (let ((before (bytes)))
+      (dotimes (i 64) (draw))
+      (- (bytes) before))))
+
 (defun run-tests ()
   (format t "~&=== glisp compiler & CPU fallback tests ===~%")
 
@@ -579,6 +592,35 @@
   ;; -------------------------------------------------------------------------
   ;; 8. Exported Docstring Audit
   ;; -------------------------------------------------------------------------
+  (sh:define-shader-fn viewport-ratio () :float
+    (/ (.x u-resolution) (.y u-resolution)))
+  (sh:define-shader :writable-coordinates ()
+    (setf (.x uv) 0.75)
+    (vec4 (.x uv) (viewport-ratio) (.z u-mouse) 1.0))
+  (check "Mutable coordinates and helper input reads survive scalar lowering"
+    (equal (multiple-value-list
+            (sh:shader-eval-cpu :writable-coordinates 0.125 0.25 8 16 0.0 1.0
+                                '((:u-mouse . #(0.0 0.0 0.25 0.0)))))
+           '(0.75 0.5 0.25 1.0)))
+
+  (sh:define-shader :scalar-grid (:uniforms ((u-gain :float :default 0.25)))
+    (let* ((x (fract (+ u-time (.x uv))))
+           (y (clamp (* u-gain (.y frag-coord)) 0.0 1.0)))
+      (vec4 x y (smoothstep 0.0 1.0 x) 1.0)))
+  (check "Offset and padded stride leave all pixels outside the target intact"
+    (let ((buf (make-array 64 :element-type '(unsigned-byte 8) :initial-element 77)))
+      (sb-sys:with-pinned-objects (buf)
+        (dolist (ds '(1 2))
+          (sh:render-to-sap :scalar-grid (sb-sys:vector-sap buf) 2 2 16
+                             :format :rgba :byte-offset 20 :downsample ds))
+        (and (loop for i below 64 always (or (<= 20 i 27) (<= 36 i 43) (= (aref buf i) 77)))
+             (equalp (subseq buf 20 24) #(128 64 128 255))
+             (equalp (subseq buf 40 44) #(128 64 128 255))))))
+  (check "Scalar shader loop with uniforms and swizzles allocates zero bytes"
+    (let ((buf (make-array 256 :element-type '(unsigned-byte 8))))
+      (sb-sys:with-pinned-objects (buf)
+        (zerop (scalar-draw-bytes (sb-sys:vector-sap buf))))))
+
   (check "Every external symbol of #:GLISP carries a non-empty docstring"
     (let ((pkg (find-package '#:glisp))
           (missing nil)

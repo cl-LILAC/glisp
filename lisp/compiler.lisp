@@ -2307,6 +2307,25 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 (defvar *cl-loop-break-stack* nil)
 (defvar *cl-loop-continue-stack* nil)
 
+(defun %scalar-builtin-form (name args)
+  ;; Typed float arguments need neither the vector dispatcher nor its &rest
+  ;; list. Use the same domain guards as %CPU-BUILTIN-CALL.
+  (case name
+    ((:abs :min :max :sin :cos :tan)
+     `(,(ecase name (:abs 'abs) (:min 'min) (:max 'max)
+                     (:sin 'sin) (:cos 'cos) (:tan 'tan)) ,@args))
+    (:floor `(values (ffloor ,@args)))
+    (:ceil `(values (fceiling ,@args)))
+    (:fract `(%s-fract ,@args))
+    (:mod `(%s-mod ,@args))
+    (:sqrt `(%s-sqrt ,@args))
+    (:inversesqrt `(%s-inversesqrt ,@args))
+    (:step `(%s-step ,@args))
+    (:sign `(%s-sign ,@args))
+    (:mix `(%s-mix ,@args))
+    (:clamp `(%s-clamp ,@args))
+    (:smoothstep `(%s-smoothstep ,@args))))
+
 (defun %ir->cl (ir var-map fn-map)
   "Translate typed shader IR node into a fast Common Lisp form for SBCL compilation."
   (etypecase ir
@@ -2396,7 +2415,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                          (ir-call-args ir))))
        (if (eq (ir-call-kind ir) :user-fn)
            `(,(gethash (ir-call-name ir) fn-map) ,@args)
-           `(%cpu-builtin-call ,(ir-call-name ir) ,(ir-node-type ir) ,@args))))
+           (or (and (eq (ir-node-type ir) :float)
+                    (every (lambda (arg) (eq (ir-node-type arg) :float)) (ir-call-args ir))
+                    (%scalar-builtin-form (ir-call-name ir) args))
+               `(%cpu-builtin-call ,(ir-call-name ir) ,(ir-node-type ir) ,@args)))))
     (ir-let
      (let ((cl-bindings nil))
        (dolist (b (ir-let-bindings ir))
@@ -2474,6 +2496,39 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 (defparameter *default-mouse-vec4*
   (make-array 4 :element-type 'single-float :initial-element 0.0f0))
 
+(defun %cpu-fragment-result (form)
+  ;; A final vec4 of scalars is already the four values our caller needs.
+  ;; Some SBCL backends heap-allocate even dynamic-extent specialized arrays.
+  (case (and (consp form) (first form))
+    ((let* progn)
+     (append (butlast form) (list (%cpu-fragment-result (car (last form))))))
+    (%v4
+     `(values ,@(loop for arg in (rest form) collect `(%s-clamp ,arg 0.0f0 1.0f0))))
+    (otherwise
+     `(let ((out ,form))
+        (values ,@(loop for i below 4 collect `(%s-clamp (aref out ,i) 0.0f0 1.0f0)))))))
+
+(defun %cpu-fragment-inputs (bindings body helpers)
+  ;; Generated input symbols are unique. Replace constant component reads
+  ;; only if *all* uses are reads. Assignment, swizzle mutation, passing the
+  ;; vector to a helper, etc. keep the original binding and access semantics.
+  (labels ((used-p (sym tree)
+             (if (consp tree)
+                 (or (used-p sym (car tree)) (used-p sym (cdr tree)))
+                 (eq tree sym))))
+    (let ((retained nil))
+      (dolist (binding bindings)
+        (destructuring-bind (sym init) binding
+          (let* ((reads (when (eq (first init) '%v2)
+                          (list (cons `(aref ,sym 0) (second init))
+                                (cons `(aref ,sym 1) (third init)))))
+                 (new-body (if reads (sublis reads body :test #'equal) body))
+                 (new-helpers (if reads (sublis reads helpers :test #'equal) helpers)))
+            (if (or (used-p sym new-body) (used-p sym new-helpers))
+                (push binding retained)
+                (setf body new-body helpers new-helpers)))))
+      (values (nreverse retained) body helpers))))
+
 (defun %compile-shader-cpu-fn (root-ir ctx uniform-specs)
   "Compile typed shader IR and helper functions into a native SBCL CPU fallback lambda."
   (let* ((u-res-sym (gensym "U-RESOLUTION"))
@@ -2500,12 +2555,14 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (dolist (u uniform-specs)
       (let ((usym (gensym (string-upcase (shader-uniform-glsl-name u)))))
         (setf (gethash (shader-uniform-glsl-name u) base-var-map) usym)
-        (push `(,usym (%cpu-lookup-uniform ,ualist-sym
-                                           ,(shader-uniform-name u)
-                                           ,(shader-uniform-glsl-name u)
-                                           ,(shader-uniform-type u)
-                                           ',(shader-uniform-default u)))
-              uniform-bindings)))
+        (let ((value `(%cpu-lookup-uniform ,ualist-sym
+                                          ,(shader-uniform-name u)
+                                          ,(shader-uniform-glsl-name u)
+                                          ,(shader-uniform-type u)
+                                          ',(shader-uniform-default u))))
+          (push (list usym (if (eq (shader-uniform-type u) :float)
+                               `(the single-float ,value) value))
+                uniform-bindings))))
     (setf uniform-bindings (nreverse uniform-bindings))
     ;; Pre-allocate Lisp symbols for helper functions
     (dolist (fn-ir (reverse (compile-ctx-fn-order ctx)))
@@ -2531,8 +2588,15 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
       (maphash (lambda (k v) (setf (gethash k main-vmap) v)) base-var-map)
       (setf (gethash "uv" main-vmap) uv-sym
             (gethash "frag_coord" main-vmap) fc-sym)
-      (let* ((main-body (%ir->cl root-ir main-vmap fn-map))
-             (form
+      (multiple-value-bind (inputs main-body helpers)
+          (%cpu-fragment-inputs
+           `((,u-res-sym (%v2 wf hf))
+             (,uv-sym (%v2 (/ xf wf) (/ yf hf)))
+             (,fc-sym (%v2 xf yf))
+             (,u-mouse-sym (%cpu-lookup-uniform ,ualist-sym :u-mouse "u_mouse"
+                                                :vec4 *default-mouse-vec4*)))
+           (%ir->cl root-ir main-vmap fn-map) label-defs)
+        (let ((form
                `(lambda (,x-sym ,y-sym ,w-sym ,h-sym ,t-sym ,s-sym ,ualist-sym)
                   (declare (optimize (speed 2) (safety 1)))
                   (block %glisp-shader-frag
@@ -2540,25 +2604,17 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                            (hf (max 1.0f0 (%f ,h-sym)))
                            (xf (%f ,x-sym))
                            (yf (%f ,y-sym))
-                           (,u-res-sym (%v2 wf hf))
                            (,u-time-sym (%f ,t-sym))
                            (,u-scale-sym (max 0.25f0 (%f ,s-sym)))
-                           (,u-mouse-sym (%cpu-lookup-uniform ,ualist-sym :u-mouse "u_mouse"
-                                                              :vec4 *default-mouse-vec4*))
-                           (,uv-sym (%v2 (/ xf wf) (/ yf hf)))
-                           (,fc-sym (%v2 xf yf))
+                           ,@inputs
                            ,@uniform-bindings)
-                      (declare (ignorable ,u-res-sym ,u-time-sym ,u-scale-sym ,u-mouse-sym
-                                          ,uv-sym ,fc-sym ,@(mapcar #'first uniform-bindings)))
-                      (labels ,label-defs
-                        (let ((out ,main-body))
-                          (values (%s-clamp (aref out 0) 0.0f0 1.0f0)
-                                  (%s-clamp (aref out 1) 0.0f0 1.0f0)
-                                  (%s-clamp (aref out 2) 0.0f0 1.0f0)
-                                  (%s-clamp (aref out 3) 0.0f0 1.0f0)))))))))
-        (handler-bind ((style-warning #'muffle-warning)
-                       (sb-ext:compiler-note #'muffle-warning))
-          (compile nil form))))))
+                      (declare (ignorable xf yf wf hf ,u-time-sym ,u-scale-sym
+                                          ,@(mapcar #'first uniform-bindings)))
+                      (labels ,helpers
+                        ,(%cpu-fragment-result main-body)))))))
+          (handler-bind ((style-warning #'muffle-warning)
+                         (sb-ext:compiler-note #'muffle-warning))
+            (compile nil form)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 12. Pure Functional Compiler, Defining Macros & Fault Guard Registry
@@ -2848,7 +2904,7 @@ Returns (VALUES PROGRAM OK-P ERROR-STRING)."
     (remhash (%sym-key name) *shaders*)))
 
 (defun shaders-by-kind (kind)
-  "Return all registered SHADER-PROGRAM instances matching KIND (:backdrop, :finish, :effect, :visualizer)."
+  "Return all registered SHADER-PROGRAM instances matching KIND (e.g. :backdrop, :effect, :screensaver)."
   (remove-if-not (lambda (p) (eq (shader-kind p) kind)) (list-shaders)))
 
 (defun find-shader-fn (name)
@@ -2924,12 +2980,14 @@ Returns (VALUES R G B A) as clamped single-floats in [0.0, 1.0]."
         (values b0 b1 b2 b3))))
 
 (defun render-to-sap (shader sap width height stride
-                      &key (time 0.0f0) (scale 1.0f0) uniforms (downsample 1) (format :bgra-premul))
+                      &key (time 0.0f0) (scale 1.0f0) uniforms (downsample 1) (byte-offset 0) (format :bgra-premul))
   "Render compiled SHADER directly into a C memory buffer SAP (SB-SYS:SYSTEM-AREA-POINTER)
 of WIDTH x HEIGHT pixels and row byte STRIDE using the pure-CL CPU fallback evaluator.
 FORMAT may be :BGRA-PREMUL (premultiplied B,G,R,A bytes, default) or :RGBA (straight R,G,B,A bytes).
 Optional integer DOWNSAMPLE (>= 1) evaluates 1 sample per NxN block for fast software previews.
-Returns SAP."
+BYTE-OFFSET starts the rectangle inside the caller-owned buffer without boxing a shifted SAP.
+The caller must provide room for the offset, padded rows and final row of pixels. Returns SAP."
+  (check-type byte-offset (integer 0 #.most-positive-fixnum))
   (let ((prog (find-shader shader))
         (premul-bgra-p (ecase format
                          (:bgra-premul t)
@@ -2958,7 +3016,7 @@ Returns SAP."
           (error "Stride ~D is smaller than WIDTH*4 (~D)" st (ash pw 2)))
         (if (= ds 1)
             (loop for py fixnum from 0 below ph do
-              (let ((row-off (the fixnum (* py st)))
+              (let ((row-off (the fixnum (+ byte-offset (* py st))))
                     (yf (+ (float py 1.0f0) 0.5f0)))
                 (declare (type fixnum row-off) (type single-float yf))
                 (loop for px fixnum from 0 below pw do
@@ -2986,7 +3044,7 @@ Returns SAP."
                       (multiple-value-bind (b0 b1 b2 b3)
                           (%pack-pixel-bytes r g b a premul-bgra-p)
                         (loop for py fixnum from by below y-end do
-                          (let ((row-off (the fixnum (* py st))))
+                          (let ((row-off (the fixnum (+ byte-offset (* py st)))))
                             (declare (type fixnum row-off))
                             (loop for px fixnum from bx below x-end do
                               (let ((off (the fixnum (+ row-off (the fixnum (ash px 2))))))
