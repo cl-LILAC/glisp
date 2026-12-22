@@ -335,6 +335,29 @@
   ;; -------------------------------------------------------------------------
   ;; 6. Fault Guard Live Hot-Reload & Recovery
   ;; -------------------------------------------------------------------------
+  (check "Report trailing forms, duplicate uniforms and GLSL collisions without replacing a running shader"
+    (let ((sh:*shaders* (make-hash-table :test #'eq)))
+      (let* ((good (sh:compile-shader-from-string
+                    "(define-shader :running () (vec4 0.7)) ; comments are fine"))
+             (cpu (sh:shader-cpu-fn good)) (revision (sh:shader-revision good))
+             (glsl (sh:shader-glsl good)))
+        (and (loop for (bad message) in
+                   '(("(define-shader :running () (vec4 0.0)) (vec4 0.3)" "after DEFINE-SHADER")
+                     ("(define-shader :running (:uniforms ((gain :float) (gain :float))) (vec4 gain))" "duplicates")
+                     ("(define-shader :running (:uniforms ((low-band :float) (low_band :float))) (vec4 low-band))" "low_band")
+                     ("(define-shader :running (:uniforms ((tint :float :glsl-name \"uv\"))) (vec4 tint))" "GLSL name")
+                     ("(define-shader :running (:uniforms ((u-time :float))) (vec4 u-time))" "duplicates"))
+                   always (multiple-value-bind (program ok err) (sh:compile-shader-from-string bad)
+                            (and (eq program good) (not ok) (search message err)
+                                 (sh:shader-faulted-p good)
+                                 (= revision (sh:shader-revision good))
+                                 (eq cpu (sh:shader-cpu-fn good))
+                                 (equal glsl (sh:shader-glsl good)))))
+             (nth-value 1 (sh:compile-shader-from-string "(vec4 0.2) (vec4 0.6)" :name :running))
+             (not (sh:shader-faulted-p good))
+             (= (1+ revision) (sh:shader-revision good))
+             (< (abs (- (sh:shader-eval-cpu good 0.5 0.5 8 8) 0.6)) 0.0001)))))
+
   (check "Fault Guard preserves last-good GLSL, CPU evaluator & revision on compile/syntax errors and recovers on fix"
     (unwind-protect
          (multiple-value-bind (p1 ok1 err1)

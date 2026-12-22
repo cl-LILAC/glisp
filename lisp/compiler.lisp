@@ -478,8 +478,16 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (when include-frag-inputs
       (push (make-env-binding :key :uv :glsl-name "uv" :type :vec2 :kind :builtin :writable-p t) env)
       (push (make-env-binding :key :frag-coord :glsl-name "frag_coord" :type :vec2 :kind :builtin :writable-p t) env))
-    ;; User uniforms
+    ;; The Lisp evaluator looks up keys, while the GPU looks up GLSL
+    ;; identifiers. Reject ambiguous bindings before either backend runs.
     (dolist (u uniform-specs)
+      (let* ((key (shader-uniform-name u)) (name (shader-uniform-glsl-name u))
+             (other (find name env :test #'string= :key #'env-binding-glsl-name)))
+        (when (%env-lookup env key)
+          (%compile-error key "Uniform ~S duplicates a uniform or fragment input" key))
+        (when other
+          (%compile-error key "Uniform ~S and ~S both use the GLSL name ~A"
+                          key (env-binding-key other) name)))
       (push (make-env-binding :key (shader-uniform-name u)
                               :glsl-name (shader-uniform-glsl-name u)
                               :type (shader-uniform-type u)
@@ -2834,7 +2842,8 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
       (nreverse forms))))
 
 (defun compile-shader-from-string (source-string &key name title kind (animated-p nil animated-p-supplied) doc uniforms)
-  "Safely read and compile SOURCE-STRING (a DEFINE-SHADER form or raw fragment body) with *READ-EVAL* NIL.
+  "Compile SOURCE-STRING with *READ-EVAL* NIL. Supply one DEFINE-SHADER form or
+one or more raw fragment body forms. Uniform keys and their GLSL names must be distinct.
 Applies Fault Guard: if compilation fails on an existing shader, its active GLSL, CPU evaluator, and
 revision are preserved while SHADER-FAULTED-P and SHADER-LAST-ERROR record the failure.
 Returns (VALUES PROGRAM OK-P ERROR-STRING)."
@@ -2856,6 +2865,10 @@ Returns (VALUES PROGRAM OK-P ERROR-STRING)."
                          (form-opts (copy-list (third first-form)))
                          (body-forms (cdddr first-form)))
                     (setf fallback-prog (or fallback-prog (gethash effective-name *shaders*)))
+                    (when (rest forms)
+                      (%compile-error (second forms)
+                                      "Unexpected form after DEFINE-SHADER ~S. Move it inside the body or compile it separately."
+                                      effective-name))
                     (when title (setf (getf form-opts :title) title))
                     (when kind (setf (getf form-opts :kind) kind))
                     (when animated-p-supplied (setf (getf form-opts :animated-p) animated-p))
