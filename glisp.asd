@@ -8,7 +8,10 @@
     :components
     ((:file "compiler")
      (:file "optimize")
+     (:file "workers")
      (:file "cpu")
+     (:file "simd-x86-64")
+     (:file "simd-arm64")
      (:file "library")))))
 
 (asdf:defsystem "glisp/egl"

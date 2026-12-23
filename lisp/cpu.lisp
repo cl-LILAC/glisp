@@ -1459,9 +1459,10 @@ helper inlining, and uniform-invariant hoisting."
                                 (lambda (frame-vmap)
                                   (emit-pixel-eval xf yf uvx uvy frame-vmap #'identity))))))
 
-                       ;; 2. Whole-buffer scanline renderer (shader-cpu-sap-fn)
+                       ;; 2. Stripe-aware whole-buffer scanline renderer (shader-cpu-sap-fn)
                        (sap-sym (gensym "SAP"))
                        (pw-sym (gensym "PW")) (ph-sym (gensym "PH"))
+                       (y0-sym (gensym "Y0")) (y1-sym (gensym "Y1"))
                        (st-sym (gensym "STRIDE")) (bo-sym (gensym "BYTE-OFF"))
                        (ds-sym (gensym "DS")) (pm-sym (gensym "PREMUL"))
                        (py-sym (gensym "PY")) (px-sym (gensym "PX"))
@@ -1473,10 +1474,10 @@ helper inlining, and uniform-invariant hoisting."
                        (pix (gensym "PIX"))
                        (eval-px-fn (gensym "EVAL-PX"))
                        (sap-lambda
-                         `(lambda (,sap-sym ,pw-sym ,ph-sym ,st-sym ,bo-sym ,ds-sym ,pm-sym
+                         `(lambda (,sap-sym ,pw-sym ,ph-sym ,y0-sym ,y1-sym ,st-sym ,bo-sym ,ds-sym ,pm-sym
                                    ,t-sym ,s-sym ,ualist-sym)
                             (declare (type sb-sys:system-area-pointer ,sap-sym)
-                                     (type fixnum ,pw-sym ,ph-sym ,st-sym ,bo-sym ,ds-sym)
+                                     (type fixnum ,pw-sym ,ph-sym ,y0-sym ,y1-sym ,st-sym ,bo-sym ,ds-sym)
                                      (type single-float ,t-sym ,s-sym)
                                      (optimize (speed 3) (safety 0)))
                             (let* ((,u-res-0 (float (max 1 ,pw-sym) 1.0f0))
@@ -1497,7 +1498,7 @@ helper inlining, and uniform-invariant hoisting."
                                 (lambda (frame-vmap)
                                   (flet ((make-scanline-loop (premul-const)
                                            `(if (= ,ds-sym 1)
-                                                (loop for ,py-sym fixnum from 0 below ,ph-sym do
+                                                (loop for ,py-sym fixnum from ,y0-sym below ,y1-sym do
                                                   (let* ((,row-off (the fixnum (+ ,bo-sym (the fixnum (* ,py-sym ,st-sym)))))
                                                          (,yf (+ (float ,py-sym 1.0f0) 0.5f0))
                                                          (,uvy (* ,yf ,inv-h)))
@@ -1515,10 +1516,10 @@ helper inlining, and uniform-invariant hoisting."
                                                           (let ((,pix ,(%sra-pack-pixel-u32 rr gg bb aa premul-const)))
                                                             (declare (type (unsigned-byte 32) ,pix))
                                                             ,(%sra-write-pixel-u32 sap-sym off-sym pix)))))))
-                                                (loop for ,by-sym fixnum from 0 below ,ph-sym by ,ds-sym do
+                                                (loop for ,by-sym fixnum from ,y0-sym below ,y1-sym by ,ds-sym do
                                                   (let* ((,yf (+ (float ,by-sym 1.0f0) ,half-ds))
                                                          (,uvy (* ,yf ,inv-h))
-                                                         (,y-end (min ,ph-sym (the fixnum (+ ,by-sym ,ds-sym)))))
+                                                         (,y-end (min ,y1-sym (the fixnum (+ ,by-sym ,ds-sym)))))
                                                     (declare (type fixnum ,y-end)
                                                              (type single-float ,yf ,uvy))
                                                     (loop for ,bx-sym fixnum from 0 below ,pw-sym by ,ds-sym do
@@ -1547,7 +1548,13 @@ helper inlining, and uniform-invariant hoisting."
                                            ,(make-scanline-loop t)
                                            ,(make-scanline-loop nil))))))
                               ,sap-sym))))
-                  (handler-bind ((style-warning #'muffle-warning)
-                                 (sb-ext:compiler-note #'muffle-warning))
-                    (values (compile nil pixel-lambda)
-                            (compile nil sap-lambda))))))))))))
+                  (let ((simd-sap-fn
+                          (when *cpu-simd-compiler-hook*
+                            (funcall (the function *cpu-simd-compiler-hook*)
+                                     hoisted-bindings pixel-ir ctx uniform-specs
+                                     ref-vars called-fns))))
+                    (handler-bind ((style-warning #'muffle-warning)
+                                   (sb-ext:compiler-note #'muffle-warning))
+                      (values (compile nil pixel-lambda)
+                              (compile nil sap-lambda)
+                              simd-sap-fn))))))))))))

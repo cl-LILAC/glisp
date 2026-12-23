@@ -800,6 +800,100 @@
                     (= a 1.0f0))))
         (sh:remove-shader :test-mrt-shader))))
 
+  ;; -------------------------------------------------------------------------
+  ;; 7e. SIMD Packet Compiler & Zero-Cons Tile Worker Pool
+  ;; -------------------------------------------------------------------------
+  (check "SIMD vs scalar SRA parity across all 6 built-in shaders (:RGBA and :BGRA-PREMUL)"
+    (let ((palette (sh:make-palette-uniforms))
+          (all-ok t))
+      (dolist (name '(:litho-archival :motif-woven-sheen :aurora-wave
+                      :cadr-blueprint :plasma-prism :litho-bevel-sheen))
+        (dolist (fmt '(:rgba :bgra-premul))
+          (let* ((ref (let ((sh:*cpu-use-simd* nil) (sh:*cpu-render-threads* 1))
+                        (sh:render-to-octets name 37 19 :time 1.25f0 :scale 1.0f0
+                                             :uniforms palette :format fmt)))
+                 (got (let ((sh:*cpu-use-simd* t) (sh:*cpu-render-threads* 1))
+                        (sh:render-to-octets name 37 19 :time 1.25f0 :scale 1.0f0
+                                             :uniforms palette :format fmt)))
+                 (max-d 0))
+            (dotimes (i (length ref))
+              (setf max-d (max max-d (abs (- (aref got i) (aref ref i))))))
+            (when (> max-d 1)
+              (format t "    SIMD mismatch on ~S (~S): max-d=~D~%" name fmt max-d)
+              (setf all-ok nil)))))
+      all-ok))
+
+  (check "SIMD handles odd widths (1, 7, 13, 33), padded stride, byte-offset & safe zero-div"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-simd-edges (:title \"SIMD Edges\" :kind :effect)
+            (let* ((a (/ (.x uv) 0.0))
+                   (b (mod (.y uv) 0.0))
+                   (c (smoothstep 0.5 0.5 (.x uv)))
+                   (d (atan 0.0))
+                   (acc 0.0))
+              (dotimes (i 12)
+                (when (> acc (+ 0.25 (* (.x uv) 0.5)))
+                  (break))
+                (setf acc (+ acc 0.08)))
+              (vec4 (+ acc a b) (+ c d (.y uv)) (sin (* (.x uv) 6.28318)) 1.0)))")
+      (unwind-protect
+           (and ok (null err)
+                (every
+                 (lambda (w)
+                   (let* ((h 7)
+                          (stride (+ (* w 4) 12))
+                          (off 16)
+                          (sz (+ off (* h stride) 16))
+                          (b-ref (make-array sz :element-type '(unsigned-byte 8) :initial-element #xAA))
+                          (b-got (make-array sz :element-type '(unsigned-byte 8) :initial-element #xAA)))
+                     (sb-sys:with-pinned-objects (b-ref b-got)
+                       (let ((sh:*cpu-use-simd* nil) (sh:*cpu-render-threads* 1))
+                         (sh:render-to-sap prog (sb-sys:vector-sap b-ref) w h stride
+                                           :byte-offset off :format :rgba))
+                       (let ((sh:*cpu-use-simd* t) (sh:*cpu-render-threads* 1))
+                         (sh:render-to-sap prog (sb-sys:vector-sap b-got) w h stride
+                                           :byte-offset off :format :rgba)))
+                     (let ((max-d 0) (guard-ok t))
+                       (dotimes (i off)
+                         (unless (= (aref b-got i) #xAA) (setf guard-ok nil)))
+                       (dotimes (i 16)
+                         (unless (= (aref b-got (+ off (* h stride) i)) #xAA) (setf guard-ok nil)))
+                       (dotimes (i sz)
+                         (setf max-d (max max-d (abs (- (aref b-got i) (aref b-ref i))))))
+                       (and guard-ok (<= max-d 1)))))
+                 '(1 7 13 33)))
+        (sh:remove-shader :test-simd-edges))))
+
+  (check "Multi-thread tile pool matches single-thread exactly (ds=1 & ds=2) with 0 B/frame consing"
+    (let* ((w 160) (h 128) (stride (* w 4))
+           (palette (sh:make-palette-uniforms))
+           (ref1 (let ((sh:*cpu-render-threads* 1))
+                   (sh:render-to-octets :aurora-wave w h :time 1.25f0 :uniforms palette :format :rgba)))
+           (mt1  (let ((sh:*cpu-render-threads* 4) (sh:*cpu-parallel-pixel-threshold* 1024))
+                   (sh:render-to-octets :aurora-wave w h :time 1.25f0 :uniforms palette :format :rgba)))
+           (ref2 (let ((sh:*cpu-render-threads* 1))
+                   (sh:render-to-octets :cadr-blueprint w h :time 1.25f0 :uniforms palette :downsample 2 :format :rgba)))
+           (mt2  (let ((sh:*cpu-render-threads* 4) (sh:*cpu-parallel-pixel-threshold* 1024))
+                   (sh:render-to-octets :cadr-blueprint w h :time 1.25f0 :uniforms palette :downsample 2 :format :rgba)))
+           (buf (make-array (* h stride) :element-type '(unsigned-byte 8) :initial-element 0))
+           (prog (sh:find-shader :aurora-wave))
+           (consed 0))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf))
+              (sh:*cpu-render-threads* 4)
+              (sh:*cpu-parallel-pixel-threshold* 1024))
+          ;; Warmup pool threads
+          (sh:render-to-sap prog sap w h stride :time 1.25f0 :uniforms palette :format :rgba)
+          (let ((b0 (sb-ext:get-bytes-consed)))
+            (dotimes (i 20)
+              (sh:render-to-sap prog sap w h stride :time 1.25f0 :uniforms palette :format :rgba))
+            (setf consed (- (sb-ext:get-bytes-consed) b0)))))
+      (sh:shutdown-cpu-workers)
+      (and (equalp ref1 mt1)
+           (equalp ref2 mt2)
+           (zerop consed))))
+
   (check "Every external symbol of #:GLISP carries a non-empty docstring"
     (let ((pkg (find-package '#:glisp))
           (missing nil)

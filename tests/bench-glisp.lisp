@@ -246,14 +246,35 @@
   (let ((pos (position flag args :test #'string=)))
     (and pos (< (1+ pos) (length args)) (nth (1+ pos) args))))
 
+(defun %has-flag (flag args)
+  (not (null (member flag args :test #'string=))))
+
+(defun %hd-cases ()
+  (let ((palette (sh:make-palette-uniforms)))
+    (list
+     (list :litho-archival     1280 720 0.0f0  1.0f0 palette)
+     (list :aurora-wave        1280 720 1.25f0 1.0f0 palette)
+     (list :plasma-prism       1280 720 1.25f0 1.0f0 nil)
+     (list :bench-sdf-raymarch 1280 720 1.25f0 1.0f0 nil))))
+
 (defun run-bench ()
   (let* ((args (rest sb-ext:*posix-argv*))
          (save-ref (%parse-arg "--save-ref" args))
          (check-ref (%parse-arg "--check-ref" args))
+         (threads-arg (%parse-arg "--threads" args))
+         (scalar-p (%has-flag "--scalar" args))
+         (hd-p (%has-flag "--hd" args))
+         (sh:*cpu-use-simd* (not scalar-p))
+         (sh:*cpu-render-threads*
+           (if threads-arg
+               (parse-integer threads-arg)
+               sh:*cpu-render-threads*))
          (cases (%bench-cases))
          (rendered nil))
-    (format t "~&=== glisp CPU Benchmark (~A ~A on ~A) ===~%"
-            (lisp-implementation-type) (lisp-implementation-version) (machine-type))
+    (format t "~&=== glisp CPU Benchmark (~A ~A on ~A | simd=~A | threads=~A) ===~%"
+            (lisp-implementation-type) (lisp-implementation-version) (machine-type)
+            (if sh:*cpu-use-simd* "ON" "OFF")
+            sh:*cpu-render-threads*)
     (format t "~24A ~9A ~9A ~8A ~8A ~12A ~6A~%"
             "Shader" "Size" "ms/frame" "FPS" "Mpix/s" "Bytes/frame" "Iters")
     (format t "~82,,,'-A~%" "")
@@ -265,13 +286,24 @@
                   name (format nil "~Dx~D" w h) ms fps mpix bytes iters)
           (push (list name w h buf) rendered))))
     (setf rendered (nreverse rendered))
+    (when hd-p
+      (format t "~&--- 720p HD CPU Stress Cases (1280x720) ---~%")
+      (dolist (c (%hd-cases))
+        (destructuring-bind (name w h time scale uniforms) c
+          (multiple-value-bind (ms fps mpix bytes iters buf)
+              (%measure-case name w h time scale uniforms)
+            (declare (ignore buf))
+            (format t "~24A ~9A ~9,3F ~8,1F ~8,2F ~12:D ~6D~%"
+                    name (format nil "~Dx~D" w h) ms fps mpix bytes iters)))))
     (when save-ref
       (%save-refs save-ref rendered)
       (format t "~&Saved reference pixels to ~A~%" save-ref))
     (when check-ref
       (format t "~&=== Pixel Parity vs ~A ===~%" check-ref)
       (unless (%check-refs check-ref rendered)
+        (sh:shutdown-cpu-workers)
         (sb-ext:exit :code 1))))
+  (sh:shutdown-cpu-workers)
   (sb-ext:exit :code 0))
 
 (run-bench)
