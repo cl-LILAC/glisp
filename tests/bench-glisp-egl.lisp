@@ -191,6 +191,77 @@
               (lambda () (egl:run-render-graph rg 0.0f0 :steps 8))))
         (egl:destroy-render-graph rg))))
 
+  ;; 4. Compute Shader (65,536 particles) + Zero-Copy Instanced Particle Draw
+  (when (and (egl:egl-compute-p) (egl:egl-instancing-p))
+    (sh:define-compute-shader :bench-particle-sim
+      (:local-size (128 1 1)
+       :buffers ((pos :vec4 :binding 0 :access :read-write)
+                 (vel :vec4 :binding 1 :access :read-write))
+       :uniforms ((u-dt :float :default 0.016)
+                  (u-count :uint :default 65536)))
+      (let ((idx (.x global-invocation-id)))
+        (when (< idx u-count)
+          (let* ((p (buf-ref pos idx))
+                 (v (buf-ref vel idx))
+                 (np (+ (.xy p) (* (.xy v) u-dt)))
+                 (nv (+ (.xy v) (* (- np) (* 0.35 u-dt)))))
+            (setf (buf-ref pos idx) (vec4 np (.zw p))
+                  (buf-ref vel idx) (vec4 nv (.zw v)))))))
+    (sh:define-vertex-shader :bench-particle-vs
+      (:attributes ((a-quad :vec2 :location 0)
+                    (a-inst :vec4 :location 1 :divisor 1))
+       :varyings ((v-uv :vec2)))
+      (setf v-uv (+ (* a-quad 0.5) 0.5))
+      (vec4 (+ (* a-quad 0.008) (.xy a-inst)) 0.0 1.0))
+    (sh:define-shader :bench-particle-fs ()
+      (let* ((d (length (- uv 0.5)))
+             (a (smoothstep 0.5 0.0 d)))
+        (vec4 (* (vec3 0.9 0.45 0.15) a) (* a 0.25))))
+    (let* ((n 65536)
+           (groups (/ n 128))
+           (cprog (egl:egl-compile-compute :bench-particle-sim))
+           (rprog (egl:egl-compile-pipeline :bench-particle-vs :bench-particle-fs))
+           (init-p (make-array (* n 4) :element-type 'single-float :initial-element 0.0f0))
+           (init-v (make-array (* n 4) :element-type 'single-float :initial-element 0.0f0))
+           (pos-ssbo (egl:egl-create-ssbo (* n 16) :initial-data init-p))
+           (vel-ssbo (egl:egl-create-ssbo (* n 16) :initial-data init-v))
+           (quad-buf (egl:egl-create-ssbo
+                      (* 12 4)
+                      :initial-data (make-array 12 :element-type 'single-float
+                                                :initial-contents '(-1.0f0 -1.0f0  1.0f0 -1.0f0  1.0f0  1.0f0
+                                                                    -1.0f0 -1.0f0  1.0f0  1.0f0 -1.0f0  1.0f0))))
+           (vao (egl:egl-create-mesh
+                 (list (list :location 0 :components 2 :buffer quad-buf :divisor 0)
+                       (list :location 1 :components 4 :buffer pos-ssbo :divisor 1))))
+           (tgt (egl:egl-target-create 1280 720 :filter :linear))
+           (bufs (list (cons 0 pos-ssbo) (cons 1 vel-ssbo)))
+           (unifs (list (egl:normalize-uniform :u-dt :float 0.016f0)
+                        (egl:normalize-uniform :u-count :uint n))))
+      (unwind-protect
+           (progn
+             (format t "~&--- Compute Shader + Zero-Copy Instanced Particles (65,536 particles, 1280x720) ---~%")
+             (%bench-thunk
+              "Compute 65,536 particles (SSBO step)"
+              (lambda ()
+                (egl:with-egl-batch ()
+                  (egl:egl-dispatch-compute cprog groups :buffers bufs :uniforms unifs))))
+             (%bench-thunk
+              "Compute 65k + Zero-Copy 65k Instanced Draw"
+              (lambda ()
+                (egl:with-egl-batch ()
+                  (egl:egl-dispatch-compute cprog groups :buffers bufs :uniforms unifs)
+                  (egl:egl-draw-instanced rprog vao tgt 6 n
+                                          :mode :triangles
+                                          :clear #(0.02f0 0.03f0 0.05f0 1.0f0)
+                                          :blend :additive)))))
+        (egl:egl-target-destroy tgt)
+        (egl:egl-destroy-mesh vao)
+        (egl:egl-destroy-ssbo quad-buf)
+        (egl:egl-destroy-ssbo pos-ssbo)
+        (egl:egl-destroy-ssbo vel-ssbo)
+        (egl:egl-destroy-program cprog)
+        (egl:egl-destroy-program rprog))))
+
   (egl:egl-shutdown)
   (sb-ext:exit :code 0))
 

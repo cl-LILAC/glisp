@@ -894,6 +894,109 @@
            (equalp ref2 mt2)
            (zerop consed))))
 
+  ;; -------------------------------------------------------------------------
+  ;; 7f. Compile-Time Autodiff (grad / deriv / sdf-normal) & Vertex/Compute Stages
+  ;; -------------------------------------------------------------------------
+  (check "Compile-time autodiff (deriv, grad, sdf-normal) matches analytic & 3D SDF normals on CPU+SIMD"
+    (sh:define-shader-fn test-ad-torus ((p :vec3) (t2 :vec2)) :float
+      (let ((q (vec2 (- (length (.xz p)) (.x t2)) (.y p))))
+        (- (length q) (.y t2))))
+    (sh:define-shader-fn test-ad-scene ((p :vec3) (tt :float)) :float
+      (let* ((q p)
+             (r (rot2 (* tt 0.7))))
+        (setf (.xz q) (* r (.xz q)))
+        (let ((d1 (test-ad-torus q (vec2 0.65 0.22)))
+              (d2 (- (length (- p (vec3 0.2 0.0 0.0))) 0.3)))
+          (min d1 d2))))
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-autodiff (:title \"AD\" :kind :effect)
+            (let* ((x (.x uv))
+                   (d (deriv (+ (* x x x) (* 2.0 (sin x))) x))
+                   (expected (+ (* 3.0 x x) (* 2.0 (cos x))))
+                   (p (vec3 (- (* (.x uv) 2.0) 1.0) (- (* (.y uv) 2.0) 1.0) 0.35))
+                   (n-ad (sdf-normal (test-ad-scene p u-time) p))
+                   (e 0.001)
+                   (n-fd (normalize
+                          (vec3 (- (test-ad-scene (+ p (vec3 e 0.0 0.0)) u-time)
+                                   (test-ad-scene (- p (vec3 e 0.0 0.0)) u-time))
+                                (- (test-ad-scene (+ p (vec3 0.0 e 0.0)) u-time)
+                                   (test-ad-scene (- p (vec3 0.0 e 0.0)) u-time))
+                                (- (test-ad-scene (+ p (vec3 0.0 0.0 e)) u-time)
+                                   (test-ad-scene (- p (vec3 0.0 0.0 e)) u-time))))))
+              (vec4 (abs (- d expected)) (length (- n-ad n-fd)) 0.0 1.0)))")
+      (unwind-protect
+           (let ((max-d-err 0.0f0) (max-n-err 0.0f0)
+                 (b-simd (sh:render-to-octets prog 16 16 :time 1.0f0 :format :rgba))
+                 (b-sra  (let ((sh:*cpu-use-simd* nil))
+                           (sh:render-to-octets prog 16 16 :time 1.0f0 :format :rgba)))
+                 (max-px 0))
+             (dotimes (j 8)
+               (dotimes (i 8)
+                 (multiple-value-bind (de ne b a)
+                     (sh:shader-eval-cpu prog (/ (+ i 0.5) 8.0) (/ (+ j 0.5) 8.0) 8 8 1.0f0)
+                   (declare (ignore b a))
+                   (setf max-d-err (max max-d-err de)
+                         max-n-err (max max-n-err ne)))))
+             (dotimes (i (length b-simd))
+               (setf max-px (max max-px (abs (- (aref b-simd i) (aref b-sra i))))))
+             (and ok (null err)
+                  (< max-d-err 1.0f-4)
+                  (< max-n-err 2.0f-3)
+                  (<= max-px 1)))
+        (sh:remove-shader :test-autodiff))))
+
+  (check "Vertex & compute shader DSL compilers emit valid ES 3.00 / ES 3.10 GLSL and enforce access rules"
+    (unwind-protect
+         (let* ((vp (sh:define-vertex-shader :test-inst-vert
+                      (:title "Inst Vert"
+                       :attributes ((a-pos :vec2 :location 0)
+                                    (a-off :vec2 :location 1 :divisor 1)
+                                    (a-col :vec4 :location 2 :divisor 1))
+                       :varyings ((v-uv :vec2) (v-col :vec4)))
+                      (setf v-uv (+ (* a-pos 0.5) 0.5)
+                            v-col a-col
+                            point-size 2.0)
+                      (vec4 (+ (* a-pos 0.2) a-off) 0.0 1.0)))
+                (cp (sh:define-compute-shader :test-comp-step
+                      (:title "Comp Step"
+                       :local-size (64 1 1)
+                       :buffers ((pos :vec4 :binding 0 :access :read-write)
+                                 (vel :vec4 :binding 1 :access :readonly)
+                                 (cnt :uint :binding 2 :access :read-write))
+                       :uniforms ((u-dt :float :default 0.016)))
+                      (let ((idx (.x global-invocation-id)))
+                        (when (< idx (buf-len pos))
+                          (let ((p (buf-ref pos idx))
+                                (v (buf-ref vel idx)))
+                            (setf (buf-ref pos idx) (+ p (* v u-dt)))
+                            (memory-barrier-buffer)
+                            (atomic-add (buf-ref cnt (uint 0)) (uint 1)))))))
+                (vglsl (sh:vertex-shader-glsl vp))
+                (cglsl (sh:compute-shader-glsl cp))
+                (ro-err (handler-case
+                            (progn
+                              (sh:compile-compute-glsl
+                               '((setf (buf-ref ro (uint 0)) 1.0))
+                               :buffers '((ro :float :binding 0 :access :readonly)))
+                              nil)
+                          (sh:shader-compile-error () t))))
+           (and (eq (sh:find-vertex-shader :test-inst-vert) vp)
+                (eq (sh:find-compute-shader :test-comp-step) cp)
+                (search "#version 300 es" vglsl)
+                (search "layout(location = 0) in vec2 a_pos;" vglsl)
+                (search "out vec4 v_col;" vglsl)
+                (search "gl_Position =" vglsl)
+                (search "#version 310 es" cglsl)
+                (search "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;" cglsl)
+                (search "layout(std430, binding = 0) buffer _glisp_ssbo_pos { vec4 pos[]; };" cglsl)
+                (search "layout(std430, binding = 1) readonly buffer _glisp_ssbo_vel { vec4 vel[]; };" cglsl)
+                (search "atomicAdd(cnt[0u], 1u)" cglsl)
+                (search "memoryBarrierBuffer();" cglsl)
+                ro-err))
+      (sh:remove-vertex-shader :test-inst-vert)
+      (sh:remove-compute-shader :test-comp-step)))
+
   (check "Every external symbol of #:GLISP carries a non-empty docstring"
     (let ((pkg (find-package '#:glisp))
           (missing nil)

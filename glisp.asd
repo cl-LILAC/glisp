@@ -8,6 +8,8 @@
     :components
     ((:file "compiler")
      (:file "optimize")
+     (:file "autodiff")
+     (:file "stages")
      (:file "workers")
      (:file "cpu")
      (:file "simd-x86-64")

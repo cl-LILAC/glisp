@@ -623,6 +623,174 @@ void main() {
         (when p2 (egl:egl-destroy-program p2)))))
 
   ;; -------------------------------------------------------------------------
+  ;; 7b. Step 4: Autodiff GPU Parity, Instanced Draw & Compute SSBO Pipeline
+  ;; -------------------------------------------------------------------------
+  (format t "[INFO] instancing=~S compute=~S~%" (egl:egl-instancing-p) (egl:egl-compute-p))
+
+  ;; Autodiff SDF normal shader CPU vs Mesa GLES 3.2 parity
+  (unwind-protect
+       (progn
+         (sh:define-shader-fn egl-ad-sphere ((p :vec3)) :float
+           (- (length (- p (vec3 0.1 -0.1 0.0))) 0.5))
+         (sh:define-shader :test-egl-autodiff
+           (:title "EGL Autodiff" :kind :effect)
+           (let* ((p (vec3 (- (* (.x uv) 2.0) 1.0) (- (* (.y uv) 2.0) 1.0) 0.4))
+                  (n (sdf-normal (egl-ad-sphere p) p)))
+             (vec4 (+ (* n 0.5) 0.5) 1.0)))
+         (multiple-value-bind (gpu-out err)
+             (egl:egl-render-shader-to-octets :test-egl-autodiff 32 32 :format :rgba)
+           (let* ((cpu-out (sh:render-to-octets :test-egl-autodiff 32 32 :format :rgba))
+                  (max-d 0))
+             (when gpu-out
+               (dotimes (i (length cpu-out))
+                 (setf max-d (max max-d (abs (- (aref gpu-out i) (aref cpu-out i)))))))
+             (check "Autodiff (sdf-normal ...) compiles in Mesa GLES 3.2 and matches CPU SIMD within +-2/255"
+               (and (null err) gpu-out (<= max-d 2))))))
+    (sh:remove-shader :test-egl-autodiff))
+
+  ;; Instanced vertex + fragment rendering (4 quads in 4 quadrants with distinct colors)
+  (when (egl:egl-instancing-p)
+    (let ((quad-buf nil) (inst-pos-buf nil) (inst-col-buf nil)
+          (vao nil) (prog nil) (tgt nil))
+      (unwind-protect
+           (progn
+             (sh:define-vertex-shader :test-egl-inst-vs
+               (:attributes ((a-pos :vec2 :location 0)
+                             (a-off :vec2 :location 1 :divisor 1)
+                             (a-col :vec4 :location 2 :divisor 1))
+                :varyings ((v-uv :vec2) (v-col :vec4)))
+               (setf v-uv (+ (* a-pos 0.5) 0.5)
+                     v-col a-col)
+               (vec4 (+ (* a-pos 0.45) a-off) 0.0 1.0))
+             (sh:define-shader :test-egl-inst-fs
+               (:varyings ((v-col :vec4)))
+               v-col)
+             (setf prog (egl:egl-compile-pipeline :test-egl-inst-vs :test-egl-inst-fs))
+             (setf quad-buf (egl:egl-create-ssbo
+                             (* 12 4)
+                             :initial-data (make-array 12 :element-type 'single-float
+                                                       :initial-contents '(-1.0f0 -1.0f0  1.0f0 -1.0f0  1.0f0  1.0f0
+                                                                           -1.0f0 -1.0f0  1.0f0  1.0f0 -1.0f0  1.0f0))))
+             (setf inst-pos-buf (egl:egl-create-ssbo
+                                 (* 8 4)
+                                 :initial-data (make-array 8 :element-type 'single-float
+                                                           :initial-contents '(-0.5f0 -0.5f0   0.5f0 -0.5f0
+                                                                               -0.5f0  0.5f0   0.5f0  0.5f0))))
+             (setf inst-col-buf (egl:egl-create-ssbo
+                                 (* 16 4)
+                                 :initial-data (make-array 16 :element-type 'single-float
+                                                           :initial-contents '(1.0f0 0.0f0 0.0f0 1.0f0
+                                                                               0.0f0 1.0f0 0.0f0 1.0f0
+                                                                               0.0f0 0.0f0 1.0f0 1.0f0
+                                                                               1.0f0 1.0f0 0.0f0 1.0f0))))
+             (setf vao (egl:egl-create-mesh
+                        (list (list :location 0 :components 2 :buffer quad-buf :divisor 0)
+                              (list :location 1 :components 2 :buffer inst-pos-buf :divisor 1)
+                              (list :location 2 :components 4 :buffer inst-col-buf :divisor 1))))
+             (setf tgt (egl:egl-target-create 64 64 :filter :nearest))
+             (let* ((draw-ok (and prog vao tgt
+                                  (egl:egl-draw-instanced prog vao tgt 6 4
+                                                          :mode :triangles
+                                                          :clear #(0.0f0 0.0f0 0.0f0 1.0f0))))
+                    (out (and draw-ok (egl:egl-readback-target-octets tgt 64 64 :format :rgba))))
+               (check "Instanced vertex+fragment pipeline renders 4 colored quads via glDrawArraysInstanced"
+                 (and draw-ok out
+                      (multiple-value-bind (r0 g0 b0 a0) (rgba-pixel out 64 16 16)
+                        (multiple-value-bind (r1 g1 b1 a1) (rgba-pixel out 64 48 16)
+                          (multiple-value-bind (r2 g2 b2 a2) (rgba-pixel out 64 16 48)
+                            (multiple-value-bind (r3 g3 b3 a3) (rgba-pixel out 64 48 48)
+                              (and (= r0 255) (= g0 0) (= b0 0) (= a0 255)
+                                   (= r1 0) (= g1 255) (= b1 0) (= a1 255)
+                                   (= r2 0) (= g2 0) (= b2 255) (= a2 255)
+                                   (= r3 255) (= g3 255) (= b3 0) (= a3 255))))))))))
+        (when tgt (egl:egl-target-destroy tgt))
+        (when vao (egl:egl-destroy-mesh vao))
+        (when quad-buf (egl:egl-destroy-ssbo quad-buf))
+        (when inst-pos-buf (egl:egl-destroy-ssbo inst-pos-buf))
+        (when inst-col-buf (egl:egl-destroy-ssbo inst-col-buf))
+        (when prog (egl:egl-destroy-program prog))
+        (sh:remove-vertex-shader :test-egl-inst-vs)
+        (sh:remove-shader :test-egl-inst-fs))))
+
+  ;; GLES 3.10 Compute shader + SSBO + atomicAdd + Zero-Copy Compute -> Instanced Draw
+  (when (egl:egl-compute-p)
+    (let ((pos-ssbo nil) (cnt-ssbo nil) (quad-buf nil)
+          (cprog nil) (rprog nil) (vao nil) (tgt nil))
+      (unwind-protect
+           (progn
+             (sh:define-compute-shader :test-egl-comp
+               (:local-size (64 1 1)
+                :buffers ((pos :vec4 :binding 0 :access :read-write)
+                          (cnt :uint :binding 1 :access :read-write))
+                :uniforms ((u-dt :float :default 0.5)
+                           (u-count :uint :default 128)))
+               (let ((idx (.x global-invocation-id)))
+                 (when (< idx u-count)
+                   (let ((p (buf-ref pos idx)))
+                     (setf (buf-ref pos idx) (+ p (vec4 (* 0.25 u-dt) (* -0.5 u-dt) 0.0 0.0)))
+                     (atomic-add (buf-ref cnt (uint 0)) (uint 1))))))
+             (sh:define-vertex-shader :test-egl-zc-vs
+               (:attributes ((a-quad :vec2 :location 0)
+                             (a-inst :vec4 :location 1 :divisor 1))
+                :varyings ((v-uv :vec2)))
+               (setf v-uv (+ (* a-quad 0.5) 0.5))
+               (vec4 (+ (* a-quad 0.2) (.xy a-inst)) 0.0 1.0))
+             (sh:define-shader :test-egl-zc-fs ()
+               (vec4 1.0 0.5 0.25 1.0))
+             (setf cprog (egl:egl-compile-compute :test-egl-comp))
+             (setf rprog (egl:egl-compile-pipeline :test-egl-zc-vs :test-egl-zc-fs))
+             (let ((init-pos (make-array (* 128 4) :element-type 'single-float :initial-element 0.0f0))
+                   (init-cnt (make-array 1 :element-type '(unsigned-byte 32) :initial-element 0)))
+               ;; Place particle 0 at (-0.125, +0.25) so after +(+0.125, -0.25) it lands dead center (0, 0)!
+               (setf (aref init-pos 0) -0.125f0
+                     (aref init-pos 1)  0.25f0)
+               (setf pos-ssbo (egl:egl-create-ssbo (* 128 16) :initial-data init-pos)
+                     cnt-ssbo (egl:egl-create-ssbo 4 :initial-data init-cnt)
+                     quad-buf (egl:egl-create-ssbo
+                               (* 12 4)
+                               :initial-data (make-array 12 :element-type 'single-float
+                                                         :initial-contents '(-1.0f0 -1.0f0  1.0f0 -1.0f0  1.0f0  1.0f0
+                                                                             -1.0f0 -1.0f0  1.0f0  1.0f0 -1.0f0  1.0f0)))
+                     vao (egl:egl-create-mesh
+                          (list (list :location 0 :components 2 :buffer quad-buf :divisor 0)
+                                (list :location 1 :components 4 :buffer pos-ssbo :divisor 1)))
+                     tgt (egl:egl-target-create 64 64 :filter :nearest))
+               (let* ((disp-ok (and cprog pos-ssbo cnt-ssbo
+                                    (egl:egl-dispatch-compute
+                                     cprog 2
+                                     :buffers (list (cons 0 pos-ssbo) (cons 1 cnt-ssbo))
+                                     :uniforms (list (egl:normalize-uniform :u-dt :float 0.5f0)
+                                                     (egl:normalize-uniform :u-count :uint 128)))))
+                      (out-pos (and disp-ok (egl:egl-read-ssbo-f32 pos-ssbo 8)))
+                      (out-cnt (and disp-ok (egl:egl-read-ssbo-u32 cnt-ssbo 1)))
+                      ;; Zero-copy instanced draw reading pos-ssbo directly from VRAM!
+                      (draw-ok (and disp-ok rprog vao tgt
+                                    (egl:egl-draw-instanced rprog vao tgt 6 1
+                                                            :mode :triangles
+                                                            :clear #(0.0f0 0.0f0 0.0f0 1.0f0))))
+                      (img (and draw-ok (egl:egl-readback-target-octets tgt 64 64 :format :rgba))))
+                 (check "GLES 3.10 compute shader updates SSBO + atomicAdd sum and feeds zero-copy instanced draw"
+                   (and disp-ok out-pos out-cnt draw-ok img
+                        (< (abs (aref out-pos 0)) 1.0f-5)
+                        (< (abs (aref out-pos 1)) 1.0f-5)
+                        (< (abs (- (aref out-pos 4) 0.125f0)) 1.0f-5)
+                        (< (abs (- (aref out-pos 5) -0.25f0)) 1.0f-5)
+                        (= (aref out-cnt 0) 128)
+                        ;; Center pixel (32, 32) must be lit by particle 0's instanced quad!
+                        (multiple-value-bind (r g b a) (rgba-pixel img 64 32 32)
+                          (and (= r 255) (near-u8-p g 128 2) (near-u8-p b 64 2) (= a 255))))))))
+        (when tgt (egl:egl-target-destroy tgt))
+        (when vao (egl:egl-destroy-mesh vao))
+        (when quad-buf (egl:egl-destroy-ssbo quad-buf))
+        (when pos-ssbo (egl:egl-destroy-ssbo pos-ssbo))
+        (when cnt-ssbo (egl:egl-destroy-ssbo cnt-ssbo))
+        (when cprog (egl:egl-destroy-program cprog))
+        (when rprog (egl:egl-destroy-program rprog))
+        (sh:remove-compute-shader :test-egl-comp)
+        (sh:remove-vertex-shader :test-egl-zc-vs)
+        (sh:remove-shader :test-egl-zc-fs))))
+
+  ;; -------------------------------------------------------------------------
   ;; 8. Shutdown + Clean Lazy Re-Initialization
   ;; -------------------------------------------------------------------------
   (check "egl-shutdown and lazy re-init succeed cleanly"

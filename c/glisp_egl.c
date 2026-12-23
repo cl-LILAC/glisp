@@ -82,6 +82,21 @@
 #ifndef GL_PROGRAM_BINARY_LENGTH
 #define GL_PROGRAM_BINARY_LENGTH 0x8741
 #endif
+#ifndef GL_COMPUTE_SHADER
+#define GL_COMPUTE_SHADER 0x91B9
+#endif
+#ifndef GL_SHADER_STORAGE_BUFFER
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#endif
+#ifndef GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+#define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001u
+#endif
+#ifndef GL_SHADER_STORAGE_BARRIER_BIT
+#define GL_SHADER_STORAGE_BARRIER_BIT 0x00002000u
+#endif
+#ifndef GL_BUFFER_UPDATE_BARRIER_BIT
+#define GL_BUFFER_UPDATE_BARRIER_BIT 0x00000200u
+#endif
 
 #define GLISP_MAX_TEX_UNITS    8u
 #define GLISP_MAX_DIM          16384u
@@ -105,6 +120,14 @@ typedef void (GL_APIENTRY *pfn_glUniform1ui)(GLint location, GLuint v0);
 typedef void (GL_APIENTRY *pfn_glUniform2ui)(GLint location, GLuint v0, GLuint v1);
 typedef void (GL_APIENTRY *pfn_glUniform3ui)(GLint location, GLuint v0, GLuint v1, GLuint v2);
 typedef void (GL_APIENTRY *pfn_glUniform4ui)(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+typedef void (GL_APIENTRY *pfn_glGenVertexArrays)(GLsizei n, GLuint *arrays);
+typedef void (GL_APIENTRY *pfn_glDeleteVertexArrays)(GLsizei n, const GLuint *arrays);
+typedef void (GL_APIENTRY *pfn_glBindVertexArray)(GLuint array);
+typedef void (GL_APIENTRY *pfn_glVertexAttribDivisor)(GLuint index, GLuint divisor);
+typedef void (GL_APIENTRY *pfn_glDrawArraysInstanced)(GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
+typedef void (GL_APIENTRY *pfn_glDispatchCompute)(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z);
+typedef void (GL_APIENTRY *pfn_glMemoryBarrier)(GLbitfield barriers);
+typedef void (GL_APIENTRY *pfn_glBindBufferBase)(GLenum target, GLuint index, GLuint buffer);
 
 typedef EGLImageKHR (EGLAPIENTRY *pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx,
                                                          EGLenum target, EGLClientBuffer buffer,
@@ -192,10 +215,13 @@ struct glisp_egl_ctx {
     EGLSurface         surf;
     bool               owns_display;
     bool               is_gles3;
+    bool               is_gles31;
     bool               has_float_targets;
     bool               has_half_float_targets;
     bool               has_dmabuf_export;
     bool               has_program_binary;
+    bool               has_instancing;
+    bool               has_compute;
     char               info_str[256];
 
     /* Batch state (eliminates per-pass eglMakeCurrent / fegetenv overhead). */
@@ -203,7 +229,7 @@ struct glisp_egl_ctx {
     glisp_saved_state_t batch_saved;
     bool                batch_quad_bound;
 
-    /* Dynamically resolved GLES 3.0 & EGL procs. */
+    /* Dynamically resolved GLES 3.0 / 3.1 & EGL procs. */
     pfn_glDrawBuffers                  fn_draw_buffers;
     pfn_glReadBuffer                   fn_read_buffer;
     pfn_glMapBufferRange               fn_map_buffer_range;
@@ -214,6 +240,14 @@ struct glisp_egl_ctx {
     pfn_glUniform2ui                   fn_uniform2ui;
     pfn_glUniform3ui                   fn_uniform3ui;
     pfn_glUniform4ui                   fn_uniform4ui;
+    pfn_glGenVertexArrays              fn_gen_vaos;
+    pfn_glDeleteVertexArrays           fn_delete_vaos;
+    pfn_glBindVertexArray              fn_bind_vao;
+    pfn_glVertexAttribDivisor          fn_attrib_divisor;
+    pfn_glDrawArraysInstanced          fn_draw_instanced;
+    pfn_glDispatchCompute              fn_dispatch_compute;
+    pfn_glMemoryBarrier                fn_memory_barrier;
+    pfn_glBindBufferBase               fn_bind_buffer_base;
     pfn_eglCreateImageKHR              fn_create_image_khr;
     pfn_eglDestroyImageKHR             fn_destroy_image_khr;
     pfn_eglExportDMABUFImageQueryMESA  fn_export_dmabuf_query;
@@ -545,21 +579,11 @@ static const uint8_t *prepare_rgba_upload(glisp_egl_ctx_t *ctx,
     return ctx->upload_buf;
 }
 
-static void draw_program_into_bound_fbo(glisp_egl_ctx_t *ctx, GLuint prog,
-                                        uint32_t width, uint32_t height,
-                                        float time_sec, float scale,
-                                        const glisp_uniform_t *uniforms,
-                                        uint32_t uniform_count) {
-    glViewport(0, 0, (GLsizei)width, (GLsizei)height);
-    if (ctx->batch_depth == 0 || !ctx->batch_quad_bound) {
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_DEPTH_TEST);
-    }
-
-    glUseProgram(prog);
-
+static uint32_t bind_program_uniforms(glisp_egl_ctx_t *ctx, GLuint prog,
+                                      uint32_t width, uint32_t height,
+                                      float time_sec, float scale,
+                                      const glisp_uniform_t *uniforms,
+                                      uint32_t uniform_count) {
     glisp_prog_cache_t *pc = prog_cache_find(ctx, prog);
     GLint loc_res   = pc ? pc->u_resolution : glGetUniformLocation(prog, "u_resolution");
     GLint loc_time  = pc ? pc->u_time       : glGetUniformLocation(prog, "u_time");
@@ -624,6 +648,25 @@ static void draw_program_into_bound_fbo(glisp_egl_ctx_t *ctx, GLuint prog,
             break;
         }
     }
+    return tex_unit;
+}
+
+static void draw_program_into_bound_fbo(glisp_egl_ctx_t *ctx, GLuint prog,
+                                        uint32_t width, uint32_t height,
+                                        float time_sec, float scale,
+                                        const glisp_uniform_t *uniforms,
+                                        uint32_t uniform_count) {
+    glViewport(0, 0, (GLsizei)width, (GLsizei)height);
+    if (ctx->batch_depth == 0 || !ctx->batch_quad_bound) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+    }
+
+    glUseProgram(prog);
+    uint32_t tex_unit = bind_program_uniforms(ctx, prog, width, height,
+                                              time_sec, scale, uniforms, uniform_count);
 
     if (ctx->batch_depth > 0) {
         if (!ctx->batch_quad_bound) {
@@ -787,8 +830,11 @@ glisp_egl_ctx_t *glisp_egl_create(char *err_buf, uint32_t err_cap) {
              renderer ? renderer : "unknown-renderer",
              version  ? version  : "unknown-version");
     ctx->is_gles3 = (version != NULL && strstr(version, "OpenGL ES 3.") != NULL);
+    ctx->is_gles31 = (version != NULL &&
+                      (strstr(version, "OpenGL ES 3.1") != NULL ||
+                       strstr(version, "OpenGL ES 3.2") != NULL));
 
-    /* Resolve GLES 3.0 and EGL extension entrypoints dynamically. */
+    /* Resolve GLES 3.0 / 3.1 and EGL extension entrypoints dynamically. */
     if (ctx->is_gles3) {
         ctx->fn_draw_buffers       = (pfn_glDrawBuffers)eglGetProcAddress("glDrawBuffers");
         ctx->fn_read_buffer        = (pfn_glReadBuffer)eglGetProcAddress("glReadBuffer");
@@ -800,6 +846,20 @@ glisp_egl_ctx_t *glisp_egl_create(char *err_buf, uint32_t err_cap) {
         ctx->fn_uniform2ui         = (pfn_glUniform2ui)eglGetProcAddress("glUniform2ui");
         ctx->fn_uniform3ui         = (pfn_glUniform3ui)eglGetProcAddress("glUniform3ui");
         ctx->fn_uniform4ui         = (pfn_glUniform4ui)eglGetProcAddress("glUniform4ui");
+        ctx->fn_gen_vaos           = (pfn_glGenVertexArrays)eglGetProcAddress("glGenVertexArrays");
+        ctx->fn_delete_vaos        = (pfn_glDeleteVertexArrays)eglGetProcAddress("glDeleteVertexArrays");
+        ctx->fn_bind_vao           = (pfn_glBindVertexArray)eglGetProcAddress("glBindVertexArray");
+        ctx->fn_attrib_divisor     = (pfn_glVertexAttribDivisor)eglGetProcAddress("glVertexAttribDivisor");
+        ctx->fn_draw_instanced     = (pfn_glDrawArraysInstanced)eglGetProcAddress("glDrawArraysInstanced");
+        ctx->has_instancing = (ctx->fn_gen_vaos && ctx->fn_delete_vaos && ctx->fn_bind_vao &&
+                               ctx->fn_attrib_divisor && ctx->fn_draw_instanced);
+    }
+    if (ctx->is_gles31) {
+        ctx->fn_dispatch_compute = (pfn_glDispatchCompute)eglGetProcAddress("glDispatchCompute");
+        ctx->fn_memory_barrier   = (pfn_glMemoryBarrier)eglGetProcAddress("glMemoryBarrier");
+        ctx->fn_bind_buffer_base = (pfn_glBindBufferBase)eglGetProcAddress("glBindBufferBase");
+        ctx->has_compute = (ctx->fn_dispatch_compute && ctx->fn_memory_barrier &&
+                            ctx->fn_bind_buffer_base);
     }
 
     ctx->has_float_targets = ctx->is_gles3 && has_ext(gl_exts, "GL_EXT_color_buffer_float");
@@ -936,6 +996,14 @@ int glisp_egl_has_dmabuf_export(glisp_egl_ctx_t *ctx) {
 
 int glisp_egl_has_program_binary(glisp_egl_ctx_t *ctx) {
     return (ctx && ctx->has_program_binary) ? 1 : 0;
+}
+
+int glisp_egl_has_instancing(glisp_egl_ctx_t *ctx) {
+    return (ctx && ctx->has_instancing) ? 1 : 0;
+}
+
+int glisp_egl_has_compute(glisp_egl_ctx_t *ctx) {
+    return (ctx && ctx->has_compute) ? 1 : 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -1790,4 +1858,353 @@ int glisp_egl_render_rgba(glisp_egl_ctx_t *ctx, uint32_t prog_id,
                           uint8_t *out_rgba, uint32_t out_stride) {
     return render_internal(ctx, prog_id, width, height, time_sec, scale,
                            uniforms, uniform_count, out_rgba, out_stride, false);
+}
+
+/* --------------------------------------------------------------------------
+ * Custom Vertex+Fragment Pipeline & Compute Shader Compilation
+ * -------------------------------------------------------------------------- */
+uint32_t glisp_egl_compile_pipeline(glisp_egl_ctx_t *ctx,
+                                    const char *vert_glsl, const char *frag_glsl,
+                                    char *err_buf, uint32_t err_cap) {
+    write_err(err_buf, err_cap, "");
+    if (!ctx || !vert_glsl || !vert_glsl[0] || !frag_glsl || !frag_glsl[0]) {
+        write_err(err_buf, err_cap, "Invalid context or empty vertex/fragment shader source");
+        return 0;
+    }
+
+    uint32_t prog_out = 0;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (!egl_enter(ctx, &saved)) {
+        write_err(err_buf, err_cap, "eglMakeCurrent failed in glisp_egl_compile_pipeline");
+        pthread_mutex_unlock(&ctx->lock);
+        return 0;
+    }
+
+    GLuint vs = compile_stage(GL_VERTEX_SHADER, vert_glsl, err_buf, err_cap);
+    GLuint fs = vs ? compile_stage(GL_FRAGMENT_SHADER, frag_glsl, err_buf, err_cap) : 0;
+    if (vs && fs) {
+        GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[2048];
+            GLsizei len = 0;
+            glGetProgramInfoLog(prog, (GLsizei)sizeof(log) - 1, &len, log);
+            log[len > 0 ? len : 0] = '\0';
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap, "Pipeline link error: %s", log);
+            }
+            glDeleteProgram(prog);
+        } else {
+            prog_cache_register(ctx, prog);
+            prog_out = (uint32_t)prog;
+        }
+    }
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+
+    egl_leave(ctx, &saved);
+    pthread_mutex_unlock(&ctx->lock);
+    return prog_out;
+}
+
+uint32_t glisp_egl_compile_compute(glisp_egl_ctx_t *ctx, const char *comp_glsl,
+                                   char *err_buf, uint32_t err_cap) {
+    write_err(err_buf, err_cap, "");
+    if (!ctx || !comp_glsl || !comp_glsl[0]) {
+        write_err(err_buf, err_cap, "Invalid context or empty compute shader source");
+        return 0;
+    }
+    if (!ctx->has_compute) {
+        write_err(err_buf, err_cap, "Compute shaders require OpenGL ES 3.1+");
+        return 0;
+    }
+
+    uint32_t prog_out = 0;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (!egl_enter(ctx, &saved)) {
+        write_err(err_buf, err_cap, "eglMakeCurrent failed in glisp_egl_compile_compute");
+        pthread_mutex_unlock(&ctx->lock);
+        return 0;
+    }
+
+    GLuint cs = compile_stage(GL_COMPUTE_SHADER, comp_glsl, err_buf, err_cap);
+    if (cs) {
+        GLuint prog = glCreateProgram();
+        glAttachShader(prog, cs);
+        glLinkProgram(prog);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[2048];
+            GLsizei len = 0;
+            glGetProgramInfoLog(prog, (GLsizei)sizeof(log) - 1, &len, log);
+            log[len > 0 ? len : 0] = '\0';
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap, "Compute link error: %s", log);
+            }
+            glDeleteProgram(prog);
+        } else {
+            prog_cache_register(ctx, prog);
+            prog_out = (uint32_t)prog;
+        }
+        glDeleteShader(cs);
+    }
+
+    egl_leave(ctx, &saved);
+    pthread_mutex_unlock(&ctx->lock);
+    return prog_out;
+}
+
+/* --------------------------------------------------------------------------
+ * GPU Buffers (SSBO / VBO), Compute Dispatch & Instanced Mesh Drawing
+ * -------------------------------------------------------------------------- */
+uint32_t glisp_egl_create_ssbo(glisp_egl_ctx_t *ctx, uint32_t byte_size,
+                               const void *initial_data) {
+    if (!ctx || byte_size == 0) return 0;
+    GLuint buf = 0;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        GLenum target = ctx->has_compute ? GL_SHADER_STORAGE_BUFFER : GL_ARRAY_BUFFER;
+        glGenBuffers(1, &buf);
+        if (buf != 0) {
+            glBindBuffer(target, buf);
+            glBufferData(target, (GLsizeiptr)byte_size, initial_data, GL_DYNAMIC_DRAW);
+            glBindBuffer(target, 0);
+            if (target == GL_ARRAY_BUFFER) ctx->batch_quad_bound = false;
+        }
+        egl_leave(ctx, &saved);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return (uint32_t)buf;
+}
+
+int glisp_egl_upload_ssbo(glisp_egl_ctx_t *ctx, uint32_t ssbo_id,
+                          uint32_t byte_offset, uint32_t byte_size,
+                          const void *data) {
+    if (!ctx || ssbo_id == 0 || byte_size == 0 || !data) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        GLenum target = ctx->has_compute ? GL_SHADER_STORAGE_BUFFER : GL_ARRAY_BUFFER;
+        glBindBuffer(target, (GLuint)ssbo_id);
+        glBufferSubData(target, (GLintptr)byte_offset, (GLsizeiptr)byte_size, data);
+        glBindBuffer(target, 0);
+        if (target == GL_ARRAY_BUFFER) ctx->batch_quad_bound = false;
+        egl_leave(ctx, &saved);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
+int glisp_egl_read_ssbo(glisp_egl_ctx_t *ctx, uint32_t ssbo_id,
+                        uint32_t byte_offset, uint32_t byte_size,
+                        void *out_data) {
+    if (!ctx || ssbo_id == 0 || byte_size == 0 || !out_data ||
+        !ctx->fn_map_buffer_range || !ctx->fn_unmap_buffer) {
+        return -1;
+    }
+    int rc = -1;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        GLenum target = ctx->has_compute ? GL_SHADER_STORAGE_BUFFER : GL_ARRAY_BUFFER;
+        glBindBuffer(target, (GLuint)ssbo_id);
+        const void *mapped = ctx->fn_map_buffer_range(
+            target, (GLintptr)byte_offset, (GLsizeiptr)byte_size, GL_MAP_READ_BIT);
+        if (mapped) {
+            memcpy(out_data, mapped, (size_t)byte_size);
+            ctx->fn_unmap_buffer(target);
+            rc = 0;
+        }
+        glBindBuffer(target, 0);
+        if (target == GL_ARRAY_BUFFER) ctx->batch_quad_bound = false;
+        egl_leave(ctx, &saved);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
+void glisp_egl_destroy_ssbo(glisp_egl_ctx_t *ctx, uint32_t ssbo_id) {
+    if (!ctx || ssbo_id == 0) return;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        GLuint b = (GLuint)ssbo_id;
+        glDeleteBuffers(1, &b);
+        egl_leave(ctx, &saved);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+int glisp_egl_dispatch_compute(glisp_egl_ctx_t *ctx, uint32_t prog_id,
+                               uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
+                               const uint32_t *ssbo_ids, const uint32_t *bindings,
+                               uint32_t ssbo_count,
+                               float time_sec, float scale,
+                               const glisp_uniform_t *uniforms,
+                               uint32_t uniform_count) {
+    if (!ctx || !ctx->has_compute || prog_id == 0 ||
+        groups_x == 0 || groups_y == 0 || groups_z == 0) {
+        return -1;
+    }
+    if (ssbo_count > 0 && (!ssbo_ids || !bindings)) return -1;
+    if (uniform_count > 0 && !uniforms) return -1;
+
+    int rc = -1;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        glUseProgram((GLuint)prog_id);
+        uint32_t tex_unit = bind_program_uniforms(ctx, (GLuint)prog_id, 0, 0,
+                                                  time_sec, scale, uniforms, uniform_count);
+        for (uint32_t i = 0; i < ssbo_count; i++) {
+            ctx->fn_bind_buffer_base(GL_SHADER_STORAGE_BUFFER, bindings[i], (GLuint)ssbo_ids[i]);
+        }
+        ctx->fn_dispatch_compute(groups_x, groups_y, groups_z);
+        ctx->fn_memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT |
+                               GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT |
+                               GL_BUFFER_UPDATE_BARRIER_BIT);
+        for (uint32_t i = 0; i < ssbo_count; i++) {
+            ctx->fn_bind_buffer_base(GL_SHADER_STORAGE_BUFFER, bindings[i], 0);
+        }
+        for (uint32_t u = 0; u < tex_unit; u++) {
+            glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        if (tex_unit > 0) glActiveTexture(GL_TEXTURE0);
+        egl_leave(ctx, &saved);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
+uint32_t glisp_egl_mesh_create(glisp_egl_ctx_t *ctx,
+                               const glisp_mesh_attr_t *attrs, uint32_t attr_count) {
+    if (!ctx || !ctx->has_instancing || !attrs || attr_count == 0) return 0;
+    GLuint vao = 0;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        ctx->fn_gen_vaos(1, &vao);
+        if (vao != 0) {
+            ctx->fn_bind_vao(vao);
+            for (uint32_t i = 0; i < attr_count; i++) {
+                const glisp_mesh_attr_t *a = &attrs[i];
+                if (a->buffer_id == 0 || a->components < 1 || a->components > 4) continue;
+                glBindBuffer(GL_ARRAY_BUFFER, (GLuint)a->buffer_id);
+                glEnableVertexAttribArray(a->location);
+                glVertexAttribPointer(a->location, (GLint)a->components, GL_FLOAT, GL_FALSE,
+                                      (GLsizei)a->stride, (const void *)(uintptr_t)a->offset);
+                ctx->fn_attrib_divisor(a->location, a->divisor);
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            ctx->fn_bind_vao(0);
+            ctx->batch_quad_bound = false;
+        }
+        egl_leave(ctx, &saved);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return (uint32_t)vao;
+}
+
+void glisp_egl_mesh_destroy(glisp_egl_ctx_t *ctx, uint32_t vao_id) {
+    if (!ctx || !ctx->has_instancing || vao_id == 0) return;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_saved_state_t saved;
+    if (egl_enter(ctx, &saved)) {
+        GLuint v = (GLuint)vao_id;
+        ctx->fn_delete_vaos(1, &v);
+        egl_leave(ctx, &saved);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+int glisp_egl_draw_instanced(glisp_egl_ctx_t *ctx, uint32_t prog_id,
+                             uint32_t vao_id, uint32_t target_id,
+                             uint32_t prim_mode, uint32_t vertex_count,
+                             uint32_t instance_count,
+                             float time_sec, float scale,
+                             const glisp_uniform_t *uniforms,
+                             uint32_t uniform_count,
+                             uint32_t clear_flag,
+                             float clear_r, float clear_g, float clear_b, float clear_a,
+                             uint32_t blend_mode) {
+    if (!ctx || !ctx->has_instancing || prog_id == 0 || vao_id == 0 || target_id == 0 ||
+        vertex_count == 0 || instance_count == 0) {
+        return -1;
+    }
+    if (uniform_count > 0 && !uniforms) return -1;
+
+    GLenum gl_mode = GL_TRIANGLES;
+    switch (prim_mode) {
+    case GLISP_PRIM_TRIANGLES:      gl_mode = GL_TRIANGLES; break;
+    case GLISP_PRIM_TRIANGLE_STRIP: gl_mode = GL_TRIANGLE_STRIP; break;
+    case GLISP_PRIM_LINES:          gl_mode = GL_LINES; break;
+    case GLISP_PRIM_POINTS:         gl_mode = GL_POINTS; break;
+    default: return -1;
+    }
+
+    int rc = -1;
+    pthread_mutex_lock(&ctx->lock);
+    glisp_fbo_target_t *t = find_target(ctx, target_id);
+    if (t) {
+        glisp_saved_state_t saved;
+        if (egl_enter(ctx, &saved)) {
+            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+            glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_DEPTH_TEST);
+
+            if (clear_flag) {
+                glClearColor(clear_r, clear_g, clear_b, clear_a);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+
+            if (blend_mode == GLISP_BLEND_ALPHA) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            } else if (blend_mode == GLISP_BLEND_ADDITIVE) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            } else {
+                glDisable(GL_BLEND);
+            }
+
+            glUseProgram((GLuint)prog_id);
+            uint32_t tex_unit = bind_program_uniforms(ctx, (GLuint)prog_id, t->width, t->height,
+                                                      time_sec, scale, uniforms, uniform_count);
+
+            ctx->fn_bind_vao((GLuint)vao_id);
+            ctx->fn_draw_instanced(gl_mode, 0, (GLsizei)vertex_count, (GLsizei)instance_count);
+            ctx->fn_bind_vao(0);
+            ctx->batch_quad_bound = false;
+
+            if (blend_mode != GLISP_BLEND_NONE) {
+                glDisable(GL_BLEND);
+            }
+            for (uint32_t u = 0; u < tex_unit; u++) {
+                glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            if (tex_unit > 0) glActiveTexture(GL_TEXTURE0);
+            if (ctx->batch_depth == 0) {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+            egl_leave(ctx, &saved);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
 }

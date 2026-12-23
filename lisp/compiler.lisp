@@ -74,13 +74,66 @@
    #:*cpu-parallel-pixel-threshold*
    #:*cpu-use-simd*
    #:shader-simd-p
-   #:shutdown-cpu-workers))
+   #:shutdown-cpu-workers
+   ;; Vertex & compute stage specs, classes, registries & compilers
+   #:shader-attribute-spec
+   #:make-shader-attribute-spec
+   #:shader-attribute-spec-p
+   #:shader-attribute-name
+   #:shader-attribute-glsl-name
+   #:shader-attribute-type
+   #:shader-attribute-location
+   #:shader-attribute-divisor
+   #:shader-varying-spec
+   #:make-shader-varying-spec
+   #:shader-varying-spec-p
+   #:shader-varying-name
+   #:shader-varying-glsl-name
+   #:shader-varying-type
+   #:shader-buffer-spec
+   #:make-shader-buffer-spec
+   #:shader-buffer-spec-p
+   #:shader-buffer-name
+   #:shader-buffer-glsl-name
+   #:shader-buffer-element-type
+   #:shader-buffer-binding
+   #:shader-buffer-access
+   #:vertex-shader-program
+   #:vertex-shader-name
+   #:vertex-shader-title
+   #:vertex-shader-doc
+   #:vertex-shader-attributes
+   #:vertex-shader-varyings
+   #:vertex-shader-uniform-specs
+   #:vertex-shader-glsl
+   #:*vertex-shaders*
+   #:define-vertex-shader
+   #:compile-vertex-glsl
+   #:find-vertex-shader
+   #:list-vertex-shaders
+   #:remove-vertex-shader
+   #:compute-shader-program
+   #:compute-shader-name
+   #:compute-shader-title
+   #:compute-shader-doc
+   #:compute-shader-local-size
+   #:compute-shader-buffers
+   #:compute-shader-uniform-specs
+   #:compute-shader-glsl
+   #:*compute-shaders*
+   #:define-compute-shader
+   #:compile-compute-glsl
+   #:find-compute-shader
+   #:list-compute-shaders
+   #:remove-compute-shader))
 
 (in-package #:glisp)
 
 (declaim (special *cpu-use-simd*))
 (declaim (ftype function %analyze-form %analyze-body %emit-glsl-stmt
-                         %optimize-ir %compile-shader-cpu-backends
+                         %optimize-ir %differentiate-ir
+                         %parse-varying-spec
+                         %compile-shader-cpu-backends
                          %dispatch-cpu-sap-render))
 
 ;;; ---------------------------------------------------------------------------
@@ -151,6 +204,28 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
   (fn nil)
   (texel-fn nil))
 
+(defstruct (shader-attribute-spec (:conc-name shader-attribute-))
+  "Descriptor for a vertex shader input attribute (layout location and instancing divisor)."
+  (name :a-pos :type keyword)
+  (glsl-name "a_pos" :type string)
+  (type :vec2 :type keyword)
+  (location 0 :type fixnum)
+  (divisor 0 :type fixnum))
+
+(defstruct (shader-varying-spec (:conc-name shader-varying-))
+  "Descriptor for a vertex-to-fragment varying interface variable."
+  (name :v-uv :type keyword)
+  (glsl-name "v_uv" :type string)
+  (type :vec2 :type keyword))
+
+(defstruct (shader-buffer-spec (:conc-name shader-buffer-))
+  "Descriptor for a GLES 3.10 std430 shader storage buffer object (SSBO) binding."
+  (name :buf :type keyword)
+  (glsl-name "buf" :type string)
+  (element-type :vec4 :type keyword)
+  (binding 0 :type fixnum)
+  (access :read-write :type keyword))
+
 (dolist (pair '((make-shader-sampler    . "Construct a CPU SHADER-SAMPLER descriptor for :SAMPLER2D uniforms.")
                 (shader-sampler-p       . "Return true if object is a SHADER-SAMPLER.")
                 (shader-sampler-width   . "Return the width in texels of a SHADER-SAMPLER.")
@@ -169,6 +244,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
    (source-string :initarg :source-string :initform ""  :accessor shader-source-string)
    (body-forms    :initarg :body-forms    :initform nil :accessor %shader-body-forms)
    (output-specs  :initarg :output-specs  :initform nil :accessor %shader-output-specs)
+   (varying-specs :initarg :varying-specs :initform nil :accessor %shader-varying-specs)
    (uniform-specs :initarg :uniform-specs :initform nil :accessor shader-uniform-specs)
    (glsl          :initarg :glsl          :initform ""  :accessor shader-glsl)
    (glsl-cache    :initarg :glsl-cache    :initform nil :accessor %shader-glsl-cache)
@@ -440,6 +516,24 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 
 (defstruct (ir-discard (:include ir-node)))
 
+(defstruct (ir-buf-ref (:include ir-node))
+  (buf-key :buf :type keyword)
+  (buf-glsl "buf" :type string)
+  (index-ir nil))
+
+(defstruct (ir-buf-len (:include ir-node))
+  (buf-key :buf :type keyword)
+  (buf-glsl "buf" :type string))
+
+(defstruct (ir-barrier (:include ir-node))
+  (kind :workgroup :type keyword))
+
+(defstruct (ir-atomic (:include ir-node))
+  (op :add :type keyword)
+  (glsl-name "atomicAdd" :type string)
+  (target-ir nil)
+  (val-ir nil))
+
 (defstruct ir-fn-compiled
   (name :fn :type keyword)
   (glsl-name "fn" :type string)
@@ -452,9 +546,12 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 ;;; ---------------------------------------------------------------------------
 
 (defstruct compile-ctx
+  (stage :fragment :type keyword)             ; :fragment, :vertex, or :compute
   (uniforms nil :type list)                   ; list of shader-uniform-spec
   (outputs nil :type list)                    ; optional list of (key glsl-name :vec4) for MRT
-  (version :es300 :type keyword)              ; :es300 or :es100
+  (varyings nil :type list)                   ; optional list of shader-varying-spec
+  (buffers nil :type list)                    ; optional list of shader-buffer-spec (compute SSBOs)
+  (version :es300 :type keyword)              ; :es300, :es100, or :es310
   (precision :highp :type keyword)            ; :highp, :mediump, or :lowp
   (loop-depth 0 :type fixnum)                 ; nesting depth for break/continue validation
   (compiled-fns (make-hash-table :test #'eq)) ; key -> ir-fn-compiled
@@ -1286,13 +1383,29 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
             (unless (= (length expanded) 2)
               (%compile-error form "Swizzle ~S expects 1 argument" expanded))
             (let ((base (%analyze-place (second expanded) form env ctx)))
-              (unless (ir-var-p base)
-                (%compile-error form "Swizzle assignment target must be a variable, got ~S" (second expanded)))
+              (unless (or (ir-var-p base) (ir-buf-ref-p base))
+                (%compile-error form "Swizzle assignment target must be a variable or buf-ref, got ~S" (second expanded)))
               (multiple-value-bind (comps idxs res-ty)
                   (%parse-swizzle-spec swiz-str (ir-node-type base) form)
                 (when (/= (length idxs) (length (remove-duplicates idxs)))
                   (%compile-error form "Swizzle lvalue .~A cannot contain duplicate components" comps))
                 (make-ir-swizzle :type res-ty :expr base :components comps :indices idxs))))
+           ((eq (%sym-key (car expanded)) :buf-ref)
+            (unless (= (length expanded) 3)
+              (%compile-error form "BUF-REF place expects 2 arguments: (buf-ref buffer index)"))
+            (let* ((bkey (%sym-key (second expanded)))
+                   (bspec (find bkey (compile-ctx-buffers ctx) :key #'shader-buffer-name :test #'eq)))
+              (unless bspec
+                (%compile-error form "Unknown compute buffer ~S in BUF-REF" (second expanded)))
+              (when (eq (shader-buffer-access bspec) :readonly)
+                (%compile-error form "Cannot write to :READONLY compute buffer ~S" (second expanded)))
+              (let ((idx-ir (%analyze-form (third expanded) env ctx t)))
+                (unless (member (ir-node-type idx-ir) '(:int :uint))
+                  (%compile-error form "BUF-REF index must be :INT or :UINT, got ~S" (ir-node-type idx-ir)))
+                (make-ir-buf-ref :type (shader-buffer-element-type bspec)
+                                 :buf-key bkey
+                                 :buf-glsl (shader-buffer-glsl-name bspec)
+                                 :index-ir idx-ir))))
            ((eq (%sym-key (car expanded)) :swizzle)
             (unless (= (length expanded) 3)
               (%compile-error form "SWIZZLE expects 2 arguments: (swizzle vec :xy)"))
@@ -1524,6 +1637,70 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
             (unless (null args)
               (%compile-error form "DISCARD takes no arguments"))
             (make-ir-discard :type :void))
+           ;; Compute SSBO buffer read, length, barriers, and atomics (#version 310 es)
+           ((eq head :buf-ref)
+            (unless (= (length args) 2)
+              (%compile-error form "BUF-REF expects 2 arguments: (buf-ref buffer index)"))
+            (let* ((bkey (%sym-key (first args)))
+                   (bspec (find bkey (compile-ctx-buffers ctx) :key #'shader-buffer-name :test #'eq)))
+              (unless bspec
+                (%compile-error form "Unknown compute buffer ~S in BUF-REF" (first args)))
+              (when (eq (shader-buffer-access bspec) :writeonly)
+                (%compile-error form "Cannot read from :WRITEONLY compute buffer ~S" (first args)))
+              (let ((idx-ir (%analyze-form (second args) env ctx t)))
+                (unless (member (ir-node-type idx-ir) '(:int :uint))
+                  (%compile-error form "BUF-REF index must be :INT or :UINT, got ~S" (ir-node-type idx-ir)))
+                (make-ir-buf-ref :type (shader-buffer-element-type bspec)
+                                 :buf-key bkey
+                                 :buf-glsl (shader-buffer-glsl-name bspec)
+                                 :index-ir idx-ir))))
+           ((eq head :buf-len)
+            (unless (= (length args) 1)
+              (%compile-error form "BUF-LEN expects 1 argument: (buf-len buffer)"))
+            (let* ((bkey (%sym-key (first args)))
+                   (bspec (find bkey (compile-ctx-buffers ctx) :key #'shader-buffer-name :test #'eq)))
+              (unless bspec
+                (%compile-error form "Unknown compute buffer ~S in BUF-LEN" (first args)))
+              (make-ir-buf-len :type :uint :buf-key bkey :buf-glsl (shader-buffer-glsl-name bspec))))
+           ((member head '(:barrier :memory-barrier :memory-barrier-buffer))
+            (unless (null args)
+              (%compile-error form "~S takes no arguments" head))
+            (unless (eq (compile-ctx-stage ctx) :compute)
+              (%compile-error form "~S is only valid inside a compute shader" head))
+            (make-ir-barrier :type :void
+                             :kind (ecase head
+                                     (:barrier :workgroup)
+                                     (:memory-barrier :memory)
+                                     (:memory-barrier-buffer :buffer))))
+           ((member head '(:atomic-add :atomic-min :atomic-max :atomic-and
+                           :atomic-or :atomic-xor :atomic-exchange))
+            (unless (= (length args) 2)
+              (%compile-error form "~S expects 2 arguments: (~A (buf-ref buf idx) val)"
+                              head (string-downcase (symbol-name head))))
+            (unless (eq (compile-ctx-stage ctx) :compute)
+              (%compile-error form "~S is only valid inside a compute shader" head))
+            (let* ((target-ir (%analyze-place (first args) form env ctx))
+                   (val-ir (%analyze-form (second args) env ctx t))
+                   (ty (ir-node-type target-ir)))
+              (unless (ir-buf-ref-p target-ir)
+                (%compile-error form "~S target must be a (buf-ref buf idx) SSBO element" head))
+              (unless (member ty '(:int :uint))
+                (%compile-error form "~S requires :INT or :UINT SSBO element, got ~S" head ty))
+              (unless (eq ty (ir-node-type val-ir))
+                (%compile-error form "~S value type ~S does not match target type ~S"
+                                head (ir-node-type val-ir) ty))
+              (make-ir-atomic :type ty
+                              :op head
+                              :glsl-name (ecase head
+                                           (:atomic-add "atomicAdd")
+                                           (:atomic-min "atomicMin")
+                                           (:atomic-max "atomicMax")
+                                           (:atomic-and "atomicAnd")
+                                           (:atomic-or "atomicOr")
+                                           (:atomic-xor "atomicXor")
+                                           (:atomic-exchange "atomicExchange"))
+                              :target-ir target-ir
+                              :val-ir val-ir)))
            ;; Logical operators
            ((eq head :not)
             (unless (= (length args) 1)
@@ -1591,6 +1768,25 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                            :bvec2 :bvec3 :bvec4
                            :mat2 :mat3 :mat4))
             (%analyze-ctor head args form env ctx))
+           ;; Compile-time automatic differentiation: (grad expr var), (deriv expr var), (sdf-normal expr var)
+           ((member head '(:grad :deriv :sdf-normal))
+            (unless (= (length args) 2)
+              (%compile-error form "~S expects 2 arguments: (~A expr var)" head (string-downcase (symbol-name head))))
+            (let* ((expr-ir (%analyze-form (first args) env ctx t))
+                   (var-form (second args)))
+              (unless (symbolp var-form)
+                (%compile-error form "~S differentiation target must be a variable symbol, got ~S" head var-form))
+              (let ((var-ir (%analyze-form var-form env ctx t)))
+                (unless (ir-var-p var-ir)
+                  (%compile-error form "~S target ~S must resolve to a variable" head var-form))
+                (let ((grad-ir (%differentiate-ir expr-ir (ir-var-glsl-name var-ir) (ir-node-type var-ir) ctx form)))
+                  (if (eq head :sdf-normal)
+                      (make-ir-call :type (ir-node-type grad-ir)
+                                    :kind :builtin
+                                    :name :normalize
+                                    :glsl-name "normalize"
+                                    :args (list grad-ir))
+                      grad-ir)))))
            ;; Explicit swizzle form (swizzle expr :xy)
            ((eq head :swizzle)
             (unless (= (length args) 2)
@@ -1655,6 +1851,8 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                 (%ir-pure-expr-p (ir-if-test ir))
                 (%ir-pure-expr-p (ir-if-then-branch ir))
                 (%ir-pure-expr-p (ir-if-else-branch ir))))
+    (ir-buf-ref (%ir-pure-expr-p (ir-buf-ref-index-ir ir)))
+    (ir-buf-len t)
     (t nil)))
 
 (defun %write-indent (stream indent)
@@ -1840,11 +2038,28 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (ir-discard
      (%write-indent stream indent)
      (format stream "discard;~%")
-     "")))
+     "")
+    (ir-buf-ref
+     (let ((idx-s (%emit-glsl-expr (ir-buf-ref-index-ir ir) ctx stream indent)))
+       (format nil "~A[~A]" (ir-buf-ref-buf-glsl ir) idx-s)))
+    (ir-buf-len
+     (format nil "uint(~A.length())" (ir-buf-len-buf-glsl ir)))
+    (ir-barrier
+     (%write-indent stream indent)
+     (format stream "~A;~%"
+             (ecase (ir-barrier-kind ir)
+               (:workgroup "barrier()")
+               (:buffer "memoryBarrierBuffer()")
+               (:memory "memoryBarrier()")))
+     "")
+    (ir-atomic
+     (let ((t-s (%emit-glsl-expr (ir-atomic-target-ir ir) ctx stream indent))
+           (v-s (%emit-glsl-expr (ir-atomic-val-ir ir) ctx stream indent)))
+       (format nil "~A(~A, ~A)" (ir-atomic-glsl-name ir) t-s v-s)))))
 
 (defun %emit-glsl-stmt (ir ctx stream indent)
   (typecase ir
-    ((or ir-let ir-progn ir-set ir-if ir-for ir-while ir-break ir-continue ir-discard)
+    ((or ir-let ir-progn ir-set ir-if ir-for ir-while ir-break ir-continue ir-discard ir-barrier)
      (%emit-glsl-expr ir ctx stream indent))
     (t
      (let ((expr (%emit-glsl-expr ir ctx stream indent)))
@@ -1862,6 +2077,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
   (let* ((es100-p (eq (compile-ctx-version ctx) :es100))
          (prec (%precision-glsl-name (compile-ctx-precision ctx)))
          (outputs (compile-ctx-outputs ctx))
+         (varyings (compile-ctx-varyings ctx))
          (out-var (if es100-p "gl_FragColor" "fragColor")))
     (with-output-to-string (s)
       (if es100-p
@@ -1869,12 +2085,21 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
             (format s "#version 100~%")
             (format s "precision ~A float;~%" prec)
             (format s "precision ~A int;~%~%" prec)
-            (format s "varying vec2 v_uv;~%~%"))
+            (format s "varying vec2 v_uv;~%")
+            (dolist (v varyings)
+              (unless (string= (shader-varying-glsl-name v) "v_uv")
+                (format s "varying ~A ~A;~%" (%type-glsl-name (shader-varying-type v))
+                        (shader-varying-glsl-name v))))
+            (format s "~%"))
           (progn
             (format s "#version 300 es~%")
             (format s "precision ~A float;~%" prec)
             (format s "precision ~A int;~%~%" prec)
             (format s "in vec2 v_uv;~%")
+            (dolist (v varyings)
+              (unless (string= (shader-varying-glsl-name v) "v_uv")
+                (format s "in ~A ~A;~%" (%type-glsl-name (shader-varying-type v))
+                        (shader-varying-glsl-name v))))
             (if outputs
                 (loop for (nil oglsl oty) in outputs
                       for loc from 0 do
@@ -2806,7 +3031,11 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                     :float-bits-to-int :int-bits-to-float
                     :smoothstep :length :distance :dot :cross :reflect :refract
                     :faceforward :any :all :transpose :inverse :determinant
-                    :sample :texel-fetch :texture-lod :tex-size))
+                    :sample :texel-fetch :texture-lod :tex-size
+                    :grad :deriv :sdf-normal
+                    :buf-ref :buf-len :barrier :memory-barrier :memory-barrier-buffer
+                    :atomic-add :atomic-min :atomic-max :atomic-and
+                    :atomic-or :atomic-xor :atomic-exchange))
         (assoc k *unary-float-builtins*)
         (%swizzle-head-string sym)
         (gethash k *shader-functions*)
@@ -2836,14 +3065,15 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
       (%compile-error outputs "At most 4 MRT :OUTPUTS are supported, got ~D" (length parsed)))
     parsed))
 
-(defun compile-shader-glsl (body-forms &key uniforms outputs (premultiply t) (clamp t)
+(defun compile-shader-glsl (body-forms &key uniforms outputs varyings (premultiply t) (clamp t)
                                          (version :es300) (precision :highp))
-  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS and MRT OUTPUTS specs)
+  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS, VARYINGS, and MRT OUTPUTS specs)
 into GLSL ES. VERSION may be :ES300 (#version 300 es, default) or :ES100 (#version 100 / GLES 2.0).
 PRECISION may be :HIGHP (default), :MEDIUMP, or :LOWP.
 When PREMULTIPLY is true (default), output writes premultiplied alpha; when NIL, straight RGBA.
 When CLAMP is true (default), single-target output is clamped to [0, 1]; pass NIL for HDR/float FBOs.
 OUTPUTS is an optional list of 1..4 (NAME :VEC4) MRT attachments (ES 3.00 only).
+VARYINGS is an optional list of (NAME TYPE) fragment inputs produced by a custom vertex shader.
 Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-PAIR is (CONS ROOT-IR CTX)."
   (unless (member version '(:es300 :es100))
     (%compile-error version "Unsupported GLSL target version ~S (expected :ES300 or :ES100)" version))
@@ -2854,14 +3084,25 @@ Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-
   (let* ((forms (%normalize-body-forms body-forms))
          (u-specs (mapcar #'%parse-uniform-spec uniforms))
          (out-specs (%parse-output-specs outputs))
-         (ctx (make-compile-ctx :uniforms u-specs :outputs out-specs
-                                :version version :precision precision))
+         (v-specs (mapcar #'%parse-varying-spec varyings))
+         (ctx (make-compile-ctx :stage :fragment :uniforms u-specs :outputs out-specs
+                                :varyings v-specs :version version :precision precision))
          (env (%make-base-env u-specs :include-frag-inputs t)))
     ;; Reserve built-in variable names in main() so user locals never shadow them in GLSL
     (dolist (reserved '("uv" "frag_coord" "u_resolution" "u_time" "u_scale" "u_mouse"))
       (setf (gethash reserved (compile-ctx-used-names ctx)) 1))
     (dolist (u u-specs)
       (setf (gethash (shader-uniform-glsl-name u) (compile-ctx-used-names ctx)) 1))
+    (dolist (v v-specs)
+      (let ((vglsl (shader-varying-glsl-name v)))
+        (setf (gethash vglsl (compile-ctx-used-names ctx)) 1)
+        (unless (string= vglsl "v_uv")
+          (push (make-env-binding :key (shader-varying-name v)
+                                  :glsl-name vglsl
+                                  :type (shader-varying-type v)
+                                  :kind :varying
+                                  :writable-p nil)
+                env))))
     (dolist (o out-specs)
       (destructuring-bind (okey oglsl oty) o
         (setf (gethash oglsl (compile-ctx-used-names ctx)) 1)
@@ -2901,6 +3142,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T T) or any pre
           (compile-shader-glsl (%shader-body-forms prog)
                                :uniforms (shader-uniform-specs prog)
                                :outputs (%shader-output-specs prog)
+                               :varyings (%shader-varying-specs prog)
                                :premultiply pm
                                :clamp cl
                                :version version
@@ -2941,13 +3183,18 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T T) or any pre
          (outputs (if (member :outputs options)
                       (getf options :outputs)
                       (and existing (%shader-output-specs existing))))
+         (varyings (if (member :varyings options)
+                       (getf options :varyings)
+                       (and existing (%shader-varying-specs existing))))
          (src-form (or source-form
                        `(define-shader ,(or key :anonymous) ,options ,@body-forms)))
          (src-str (or source-string (%format-shader-source src-form))))
     (multiple-value-bind (glsl u-specs ast-pair)
-        (compile-shader-glsl body-forms :uniforms uniforms :outputs outputs)
+        (compile-shader-glsl body-forms :uniforms uniforms :outputs outputs :varyings varyings)
       (multiple-value-bind (cpu-fn cpu-sap-fn cpu-simd-sap-fn)
-          (%compile-shader-cpu-backends (car ast-pair) (cdr ast-pair) u-specs)
+          (if varyings
+              (values (lambda (&rest ignored) (declare (ignore ignored)) (values 0.0f0 0.0f0 0.0f0 1.0f0)) nil nil)
+              (%compile-shader-cpu-backends (car ast-pair) (cdr ast-pair) u-specs))
         (if existing
             (progn
               (setf (shader-title existing) title
@@ -2958,6 +3205,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T T) or any pre
                     (shader-source-string existing) src-str
                     (%shader-body-forms existing) body-forms
                     (%shader-output-specs existing) outputs
+                    (%shader-varying-specs existing) varyings
                     (shader-uniform-specs existing) u-specs
                     (shader-glsl existing) glsl
                     (%shader-glsl-cache existing) nil
@@ -2978,6 +3226,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T T) or any pre
                                        :source-string src-str
                                        :body-forms body-forms
                                        :output-specs outputs
+                                       :varying-specs varyings
                                        :uniform-specs u-specs
                                        :glsl glsl
                                        :glsl-cache nil

@@ -15,10 +15,14 @@
    #:egl-float-targets-p
    #:egl-dmabuf-export-p
    #:egl-program-binary-p
+   #:egl-instancing-p
+   #:egl-compute-p
    #:egl-begin-batch
    #:egl-end-batch
    #:with-egl-batch
    #:egl-compile
+   #:egl-compile-pipeline
+   #:egl-compile-compute
    #:egl-destroy-program
    #:egl-get-program-binary
    #:egl-load-program-binary
@@ -53,7 +57,17 @@
    #:run-render-graph
    #:render-graph-target
    #:render-graph-texture
-   #:destroy-render-graph))
+   #:destroy-render-graph
+   ;; Compute SSBOs, dispatch & instanced vertex+fragment drawing
+   #:egl-create-ssbo
+   #:egl-upload-ssbo
+   #:egl-read-ssbo-f32
+   #:egl-read-ssbo-u32
+   #:egl-destroy-ssbo
+   #:egl-dispatch-compute
+   #:egl-create-mesh
+   #:egl-destroy-mesh
+   #:egl-draw-instanced))
 
 (in-package #:glisp.egl)
 
@@ -88,8 +102,18 @@
 
   (defconstant +uniform-struct-size+ 32)
   (defconstant +dmabuf-struct-size+  32)
+  (defconstant +mesh-attr-size+      24)
   (defconstant +max-shader-uniforms+ 64)
-  (defconstant +err-scratch-cap+     4096))
+  (defconstant +err-scratch-cap+     4096)
+
+  (defconstant +glisp-prim-triangles+      0)
+  (defconstant +glisp-prim-triangle-strip+ 1)
+  (defconstant +glisp-prim-lines+          2)
+  (defconstant +glisp-prim-points+         3)
+
+  (defconstant +glisp-blend-none+     0)
+  (defconstant +glisp-blend-alpha+    1)
+  (defconstant +glisp-blend-additive+ 2))
 
 (defparameter *source-directory*
   (let ((file '#.(or *compile-file-truename* *load-truename*)))
@@ -381,9 +405,13 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
 (defvar *addr-egl-has-float* nil)
 (defvar *addr-egl-has-dmabuf* nil)
 (defvar *addr-egl-has-progbin* nil)
+(defvar *addr-egl-has-instancing* nil)
+(defvar *addr-egl-has-compute* nil)
 (defvar *addr-egl-begin-batch* nil)
 (defvar *addr-egl-end-batch* nil)
 (defvar *addr-egl-compile* nil)
+(defvar *addr-egl-compile-pipeline* nil)
+(defvar *addr-egl-compile-compute* nil)
 (defvar *addr-egl-program-destroy* nil)
 (defvar *addr-egl-get-progbin* nil)
 (defvar *addr-egl-load-progbin* nil)
@@ -411,6 +439,14 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
 (defvar *addr-egl-readback-f32* nil)
 (defvar *addr-egl-render-bgra* nil)
 (defvar *addr-egl-render-rgba* nil)
+(defvar *addr-egl-create-ssbo* nil)
+(defvar *addr-egl-upload-ssbo* nil)
+(defvar *addr-egl-read-ssbo* nil)
+(defvar *addr-egl-destroy-ssbo* nil)
+(defvar *addr-egl-dispatch-compute* nil)
+(defvar *addr-egl-mesh-create* nil)
+(defvar *addr-egl-mesh-destroy* nil)
+(defvar *addr-egl-draw-instanced* nil)
 
 (defun %egl-library-candidates ()
   (remove nil
@@ -434,9 +470,13 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
                   (a-hflt (%lookup-foreign-sym "glisp_egl_has_float_targets"))
                   (a-hdma (%lookup-foreign-sym "glisp_egl_has_dmabuf_export"))
                   (a-hpbn (%lookup-foreign-sym "glisp_egl_has_program_binary"))
+                  (a-hins (%lookup-foreign-sym "glisp_egl_has_instancing"))
+                  (a-hcmp (%lookup-foreign-sym "glisp_egl_has_compute"))
                   (a-bbat (%lookup-foreign-sym "glisp_egl_begin_batch"))
                   (a-ebat (%lookup-foreign-sym "glisp_egl_end_batch"))
                   (a-cmp  (%lookup-foreign-sym "glisp_egl_compile"))
+                  (a-cpip (%lookup-foreign-sym "glisp_egl_compile_pipeline"))
+                  (a-ccmp (%lookup-foreign-sym "glisp_egl_compile_compute"))
                   (a-pde  (%lookup-foreign-sym "glisp_egl_program_destroy"))
                   (a-gpbn (%lookup-foreign-sym "glisp_egl_get_program_binary"))
                   (a-lpbn (%lookup-foreign-sym "glisp_egl_load_program_binary"))
@@ -463,7 +503,15 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
                   (a-rarg (%lookup-foreign-sym "glisp_egl_readback_target_async_rgba"))
                   (a-rbf3 (%lookup-foreign-sym "glisp_egl_readback_target_f32"))
                   (a-rbgr (%lookup-foreign-sym "glisp_egl_render_bgra"))
-                  (a-rrgb (%lookup-foreign-sym "glisp_egl_render_rgba")))
+                  (a-rrgb (%lookup-foreign-sym "glisp_egl_render_rgba"))
+                  (a-cssb (%lookup-foreign-sym "glisp_egl_create_ssbo"))
+                  (a-ussb (%lookup-foreign-sym "glisp_egl_upload_ssbo"))
+                  (a-rssb (%lookup-foreign-sym "glisp_egl_read_ssbo"))
+                  (a-dssb (%lookup-foreign-sym "glisp_egl_destroy_ssbo"))
+                  (a-dcmp (%lookup-foreign-sym "glisp_egl_dispatch_compute"))
+                  (a-mcre (%lookup-foreign-sym "glisp_egl_mesh_create"))
+                  (a-mdes (%lookup-foreign-sym "glisp_egl_mesh_destroy"))
+                  (a-dins (%lookup-foreign-sym "glisp_egl_draw_instanced")))
               (unless (and a-cre a-des a-inf a-cmp a-pde a-ubgr a-urgb a-tde a-rbgr a-rrgb)
                 (error "Missing glisp_egl_* symbols in ~A" truename))
               (setf *addr-egl-create* a-cre
@@ -473,9 +521,13 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
                     *addr-egl-has-float* a-hflt
                     *addr-egl-has-dmabuf* a-hdma
                     *addr-egl-has-progbin* a-hpbn
+                    *addr-egl-has-instancing* a-hins
+                    *addr-egl-has-compute* a-hcmp
                     *addr-egl-begin-batch* a-bbat
                     *addr-egl-end-batch* a-ebat
                     *addr-egl-compile* a-cmp
+                    *addr-egl-compile-pipeline* a-cpip
+                    *addr-egl-compile-compute* a-ccmp
                     *addr-egl-program-destroy* a-pde
                     *addr-egl-get-progbin* a-gpbn
                     *addr-egl-load-progbin* a-lpbn
@@ -503,6 +555,14 @@ Returns (VALUES SAP COUNT). Must be called while holding *EGL-FFI-LOCK*."
                     *addr-egl-readback-f32* a-rbf3
                     *addr-egl-render-bgra* a-rbgr
                     *addr-egl-render-rgba* a-rrgb
+                    *addr-egl-create-ssbo* a-cssb
+                    *addr-egl-upload-ssbo* a-ussb
+                    *addr-egl-read-ssbo* a-rssb
+                    *addr-egl-destroy-ssbo* a-dssb
+                    *addr-egl-dispatch-compute* a-dcmp
+                    *addr-egl-mesh-create* a-mcre
+                    *addr-egl-mesh-destroy* a-mdes
+                    *addr-egl-draw-instanced* a-dins
                     *egl-lib-loaded* truename
                     *egl-lib-rejected* nil
                     *egl-last-error* nil)
@@ -1278,3 +1338,309 @@ fresh context."
       (setf *egl-ctx* nil))
     (clrhash *egl-target-sizes*))
   t)
+
+;;; ---------------------------------------------------------------------------
+;;; Instanced Vertex+Fragment Pipelines & Compute Shaders / SSBOs
+;;; ---------------------------------------------------------------------------
+
+(defun egl-instancing-p ()
+  "Return T if the active EGL/GLES context supports VAO + glDrawArraysInstanced (GLES 3.0+)."
+  (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+    (let ((ctx (%ensure-egl-ctx)))
+      (and ctx *addr-egl-has-instancing*
+           (plusp (%foreign-call *addr-egl-has-instancing* sb-alien:int
+                                 (sb-sys:system-area-pointer ctx)))))))
+
+(defun egl-compute-p ()
+  "Return T if the active EGL/GLES context supports GLES 3.1+ compute shaders and SSBOs."
+  (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+    (let ((ctx (%ensure-egl-ctx)))
+      (and ctx *addr-egl-has-compute*
+           (plusp (%foreign-call *addr-egl-has-compute* sb-alien:int
+                                 (sb-sys:system-area-pointer ctx)))))))
+
+(defun egl-compile-pipeline (vert frag)
+  "Compile a custom vertex + fragment shader pipeline. VERT may be a GLSL string,
+a GLISP:VERTEX-SHADER-PROGRAM, or a registered vertex shader name. FRAG may be a
+GLSL string, a GLISP:SHADER-PROGRAM, or a registered fragment shader name.
+Returns (VALUES PROG-ID NIL) on success, or (VALUES NIL ERROR-STRING) on failure."
+  (let ((vert-src (cond
+                    ((stringp vert) vert)
+                    ((typep vert 'glisp:vertex-shader-program) (glisp:vertex-shader-glsl vert))
+                    ((glisp:find-vertex-shader vert) (glisp:vertex-shader-glsl (glisp:find-vertex-shader vert)))
+                    (t nil)))
+        (frag-src (cond
+                    ((stringp frag) frag)
+                    ((typep frag 'glisp:shader-program) (glisp:shader-glsl frag))
+                    ((glisp:find-shader frag) (glisp:shader-glsl (glisp:find-shader frag)))
+                    (t nil))))
+    (unless (and vert-src frag-src)
+      (return-from egl-compile-pipeline
+        (values nil "Vertex and fragment sources must be GLSL strings or registered shader programs")))
+    (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+      (let ((ctx (%ensure-egl-ctx)))
+        (if (or (null ctx) (null *addr-egl-compile-pipeline*))
+            (values nil (or *egl-last-error* "Standalone glisp EGL pipeline compiler unavailable"))
+            (progn
+              (%ensure-scratch-buffers)
+              (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
+              (let ((prog (%foreign-call *addr-egl-compile-pipeline* (sb-alien:unsigned 32)
+                                         (sb-sys:system-area-pointer ctx)
+                                         ((sb-alien:c-string :external-format :utf-8) vert-src)
+                                         ((sb-alien:c-string :external-format :utf-8) frag-src)
+                                         (sb-sys:system-area-pointer *err-scratch-sap*)
+                                         ((sb-alien:unsigned 32) +err-scratch-cap+))))
+                (if (plusp prog)
+                    (values prog nil)
+                    (let ((err (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+)))
+                      (values nil (if (plusp (length err)) err "EGL pipeline compilation failed")))))))))))
+
+(defun egl-compile-compute (comp)
+  "Compile a GLES 3.10 compute shader. COMP may be a GLSL string, a
+GLISP:COMPUTE-SHADER-PROGRAM, or a registered compute shader name.
+Returns (VALUES PROG-ID NIL) on success, or (VALUES NIL ERROR-STRING) on failure."
+  (let ((comp-src (cond
+                    ((stringp comp) comp)
+                    ((typep comp 'glisp:compute-shader-program) (glisp:compute-shader-glsl comp))
+                    ((glisp:find-compute-shader comp) (glisp:compute-shader-glsl (glisp:find-compute-shader comp)))
+                    (t nil))))
+    (unless comp-src
+      (return-from egl-compile-compute
+        (values nil "Compute source must be a GLSL string or registered compute shader program")))
+    (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+      (let ((ctx (%ensure-egl-ctx)))
+        (if (or (null ctx) (null *addr-egl-compile-compute*))
+            (values nil (or *egl-last-error* "Standalone glisp EGL compute compiler unavailable"))
+            (progn
+              (%ensure-scratch-buffers)
+              (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
+              (let ((prog (%foreign-call *addr-egl-compile-compute* (sb-alien:unsigned 32)
+                                         (sb-sys:system-area-pointer ctx)
+                                         ((sb-alien:c-string :external-format :utf-8) comp-src)
+                                         (sb-sys:system-area-pointer *err-scratch-sap*)
+                                         ((sb-alien:unsigned 32) +err-scratch-cap+))))
+                (if (plusp prog)
+                    (values prog nil)
+                    (let ((err (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+)))
+                      (values nil (if (plusp (length err)) err "EGL compute compilation failed")))))))))))
+
+(defun %ssbo-vector-and-bytes (data)
+  (etypecase data
+    (null (values nil 0))
+    ((simple-array single-float (*)) (values data (* (length data) 4)))
+    ((simple-array (unsigned-byte 32) (*)) (values data (* (length data) 4)))
+    ((simple-array (signed-byte 32) (*)) (values data (* (length data) 4)))
+    ((simple-array (unsigned-byte 8) (*)) (values data (length data)))
+    (vector
+     (let ((arr (coerce data '(simple-array single-float (*)))))
+       (values arr (* (length arr) 4))))))
+
+(defun egl-create-ssbo (byte-size &key initial-data)
+  "Allocate a GPU buffer object (usable as both a compute SSBO and an instanced
+vertex attribute buffer) of BYTE-SIZE bytes, optionally seeded from INITIAL-DATA
+(a SINGLE-FLOAT, (UNSIGNED-BYTE 32), (SIGNED-BYTE 32), or (UNSIGNED-BYTE 8) vector).
+Returns a positive buffer ID or NIL."
+  (multiple-value-bind (vec data-bytes) (%ssbo-vector-and-bytes initial-data)
+    (let ((sz (max (if (integerp byte-size) byte-size 0) data-bytes)))
+      (when (plusp sz)
+        (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+          (let ((ctx (%ensure-egl-ctx)))
+            (when (and ctx *addr-egl-create-ssbo*)
+              (let ((id (if vec
+                            (sb-sys:with-pinned-objects (vec)
+                              (%foreign-call *addr-egl-create-ssbo* (sb-alien:unsigned 32)
+                                             (sb-sys:system-area-pointer ctx)
+                                             ((sb-alien:unsigned 32) sz)
+                                             (sb-sys:system-area-pointer (sb-sys:vector-sap vec))))
+                            (%foreign-call *addr-egl-create-ssbo* (sb-alien:unsigned 32)
+                                           (sb-sys:system-area-pointer ctx)
+                                           ((sb-alien:unsigned 32) sz)
+                                           (sb-sys:system-area-pointer (sb-sys:int-sap 0))))))
+                (when (plusp id) id)))))))))
+
+(defun egl-upload-ssbo (ssbo-id data &key (byte-offset 0))
+  "Upload DATA (a SINGLE-FLOAT, UB32, SB32, or UB8 vector) into GPU buffer SSBO-ID
+starting at BYTE-OFFSET. Returns T on success or NIL on failure."
+  (when (and (integerp ssbo-id) (plusp ssbo-id) data)
+    (multiple-value-bind (vec nbytes) (%ssbo-vector-and-bytes data)
+      (when (and vec (plusp nbytes))
+        (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+          (let ((ctx (%ensure-egl-ctx)))
+            (when (and ctx *addr-egl-upload-ssbo*)
+              (sb-sys:with-pinned-objects (vec)
+                (zerop (%foreign-call *addr-egl-upload-ssbo* sb-alien:int
+                                      (sb-sys:system-area-pointer ctx)
+                                      ((sb-alien:unsigned 32) ssbo-id)
+                                      ((sb-alien:unsigned 32) byte-offset)
+                                      ((sb-alien:unsigned 32) nbytes)
+                                      (sb-sys:system-area-pointer (sb-sys:vector-sap vec))))))))))))
+
+(defun egl-read-ssbo-f32 (ssbo-id float-count &key (byte-offset 0) out)
+  "Read FLOAT-COUNT single-floats from GPU buffer SSBO-ID starting at BYTE-OFFSET
+into optional destination vector OUT (or a freshly allocated SINGLE-FLOAT array).
+Returns the SINGLE-FLOAT array on success or NIL on failure."
+  (when (and (integerp ssbo-id) (plusp ssbo-id) (integerp float-count) (plusp float-count))
+    (let ((buf (or out (make-array float-count :element-type 'single-float :initial-element 0.0f0))))
+      (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+        (let ((ctx (%ensure-egl-ctx)))
+          (when (and ctx *addr-egl-read-ssbo*)
+            (sb-sys:with-pinned-objects (buf)
+              (when (zerop (%foreign-call *addr-egl-read-ssbo* sb-alien:int
+                                          (sb-sys:system-area-pointer ctx)
+                                          ((sb-alien:unsigned 32) ssbo-id)
+                                          ((sb-alien:unsigned 32) byte-offset)
+                                          ((sb-alien:unsigned 32) (* float-count 4))
+                                          (sb-sys:system-area-pointer (sb-sys:vector-sap buf))))
+                buf))))))))
+
+(defun egl-read-ssbo-u32 (ssbo-id uint-count &key (byte-offset 0) out)
+  "Read UINT-COUNT 32-bit unsigned integers from GPU buffer SSBO-ID starting at
+BYTE-OFFSET into optional OUT (or a freshly allocated (UNSIGNED-BYTE 32) array).
+Returns the UB32 array on success or NIL on failure."
+  (when (and (integerp ssbo-id) (plusp ssbo-id) (integerp uint-count) (plusp uint-count))
+    (let ((buf (or out (make-array uint-count :element-type '(unsigned-byte 32) :initial-element 0))))
+      (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+        (let ((ctx (%ensure-egl-ctx)))
+          (when (and ctx *addr-egl-read-ssbo*)
+            (sb-sys:with-pinned-objects (buf)
+              (when (zerop (%foreign-call *addr-egl-read-ssbo* sb-alien:int
+                                          (sb-sys:system-area-pointer ctx)
+                                          ((sb-alien:unsigned 32) ssbo-id)
+                                          ((sb-alien:unsigned 32) byte-offset)
+                                          ((sb-alien:unsigned 32) (* uint-count 4))
+                                          (sb-sys:system-area-pointer (sb-sys:vector-sap buf))))
+                buf))))))))
+
+(defun egl-destroy-ssbo (ssbo-id)
+  "Delete a GPU SSBO/VBO buffer object SSBO-ID previously returned by EGL-CREATE-SSBO."
+  (when (and (integerp ssbo-id) (plusp ssbo-id))
+    (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+      (when (and *egl-ctx* *addr-egl-destroy-ssbo*)
+        (%foreign-call *addr-egl-destroy-ssbo* sb-alien:void
+                       (sb-sys:system-area-pointer *egl-ctx*)
+                       ((sb-alien:unsigned 32) ssbo-id)))))
+  (values))
+
+(defun egl-dispatch-compute (prog-id groups-x
+                             &key (groups-y 1) (groups-z 1) buffers
+                               (time 0.0f0) (scale 1.0f0) uniforms)
+  "Dispatch compiled GLES 3.10 compute program PROG-ID over (GROUPS-X GROUPS-Y GROUPS-Z)
+workgroups. BUFFERS is a list of (BINDING-INDEX . SSBO-ID) cons pairs bound to std430
+SSBO slots. Automatically issues a shader-storage + vertex-attrib memory barrier.
+Returns T on success or NIL on failure."
+  (when (and (integerp prog-id) (plusp prog-id)
+             (integerp groups-x) (plusp groups-x)
+             (integerp groups-y) (plusp groups-y)
+             (integerp groups-z) (plusp groups-z))
+    (let* ((n-bufs (length buffers))
+           (ids-arr (make-array (max 1 n-bufs) :element-type '(unsigned-byte 32) :initial-element 0))
+           (bnd-arr (make-array (max 1 n-bufs) :element-type '(unsigned-byte 32) :initial-element 0)))
+      (loop for (binding . ssbo-id) in buffers for i from 0 do
+        (setf (aref bnd-arr i) binding
+              (aref ids-arr i) ssbo-id))
+      (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+        (let ((ctx (%ensure-egl-ctx)))
+          (when (and ctx *addr-egl-dispatch-compute*)
+            (multiple-value-bind (u-sap u-count) (%pack-uniforms uniforms)
+              (sb-sys:with-pinned-objects (ids-arr bnd-arr)
+                (zerop (%foreign-call *addr-egl-dispatch-compute* sb-alien:int
+                                      (sb-sys:system-area-pointer ctx)
+                                      ((sb-alien:unsigned 32) prog-id)
+                                      ((sb-alien:unsigned 32) groups-x)
+                                      ((sb-alien:unsigned 32) groups-y)
+                                      ((sb-alien:unsigned 32) groups-z)
+                                      (sb-sys:system-area-pointer (if (plusp n-bufs) (sb-sys:vector-sap ids-arr) (sb-sys:int-sap 0)))
+                                      (sb-sys:system-area-pointer (if (plusp n-bufs) (sb-sys:vector-sap bnd-arr) (sb-sys:int-sap 0)))
+                                      ((sb-alien:unsigned 32) n-bufs)
+                                      (sb-alien:single-float (float time 1.0f0))
+                                      (sb-alien:single-float (max 0.25f0 (float scale 1.0f0)))
+                                      (sb-sys:system-area-pointer u-sap)
+                                      ((sb-alien:unsigned 32) u-count)))))))))))
+
+(defun egl-create-mesh (attrs)
+  "Create a VAO mesh binding vertex and/or per-instance attribute buffers.
+ATTRS is a non-empty list of plists:
+  (:location N :components 1..4 :buffer BUFFER-ID &key (stride 0) (offset 0) (divisor 0)).
+Passing a compute SSBO buffer ID with :DIVISOR 1 enables zero-copy compute-to-instanced rendering.
+Returns a positive VAO mesh ID or NIL."
+  (when (and (consp attrs) (plusp (length attrs)))
+    (let* ((n (length attrs))
+           (raw (make-array (* n +mesh-attr-size+) :element-type '(unsigned-byte 8) :initial-element 0)))
+      (sb-sys:with-pinned-objects (raw)
+        (let ((sap (sb-sys:vector-sap raw)))
+          (loop for spec in attrs for i from 0 do
+            (let ((off (* i +mesh-attr-size+)))
+              (setf (sb-sys:sap-ref-32 sap (+ off 0))  (or (getf spec :location) i)
+                    (sb-sys:sap-ref-32 sap (+ off 4))  (or (getf spec :components) 2)
+                    (sb-sys:sap-ref-32 sap (+ off 8))  (or (getf spec :stride) 0)
+                    (sb-sys:sap-ref-32 sap (+ off 12)) (or (getf spec :offset) 0)
+                    (sb-sys:sap-ref-32 sap (+ off 16)) (or (getf spec :divisor) 0)
+                    (sb-sys:sap-ref-32 sap (+ off 20)) (or (getf spec :buffer) 0))))
+          (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+            (let ((ctx (%ensure-egl-ctx)))
+              (when (and ctx *addr-egl-mesh-create*)
+                (let ((vao (%foreign-call *addr-egl-mesh-create* (sb-alien:unsigned 32)
+                                          (sb-sys:system-area-pointer ctx)
+                                          (sb-sys:system-area-pointer sap)
+                                          ((sb-alien:unsigned 32) n))))
+                  (when (plusp vao) vao))))))))))
+
+(defun egl-destroy-mesh (vao-id)
+  "Delete a VAO mesh VAO-ID previously created by EGL-CREATE-MESH."
+  (when (and (integerp vao-id) (plusp vao-id))
+    (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+      (when (and *egl-ctx* *addr-egl-mesh-destroy*)
+        (%foreign-call *addr-egl-mesh-destroy* sb-alien:void
+                       (sb-sys:system-area-pointer *egl-ctx*)
+                       ((sb-alien:unsigned 32) vao-id)))))
+  (values))
+
+(defun egl-draw-instanced (prog-id mesh-id target-id vertex-count instance-count
+                           &key (mode :triangles) (time 0.0f0) (scale 1.0f0)
+                             uniforms clear (blend :none))
+  "Draw INSTANCE-COUNT instances of VERTEX-COUNT vertices from MESH-ID into
+FBO TARGET-ID using custom pipeline PROG-ID (via glDrawArraysInstanced).
+MODE may be :TRIANGLES (default), :TRIANGLE-STRIP, :LINES, or :POINTS.
+CLEAR may be NIL or a 4-element color sequence #(R G B A) to clear before drawing.
+BLEND may be :NONE (default), :ALPHA, or :ADDITIVE. Returns T on success or NIL."
+  (let ((pmode (ecase mode
+                 (:triangles +glisp-prim-triangles+)
+                 (:triangle-strip +glisp-prim-triangle-strip+)
+                 (:lines +glisp-prim-lines+)
+                 (:points +glisp-prim-points+)))
+        (bmode (ecase blend
+                 (:none +glisp-blend-none+)
+                 (:alpha +glisp-blend-alpha+)
+                 (:additive +glisp-blend-additive+)))
+        (clear-flag (if clear 1 0))
+        (cr (if clear (%seq-float clear 0) 0.0f0))
+        (cg (if clear (%seq-float clear 1) 0.0f0))
+        (cb (if clear (%seq-float clear 2) 0.0f0))
+        (ca (if clear (%seq-float clear 3) 1.0f0)))
+    (when (and (integerp prog-id) (plusp prog-id)
+               (integerp mesh-id) (plusp mesh-id)
+               (integerp target-id) (plusp target-id)
+               (integerp vertex-count) (plusp vertex-count)
+               (integerp instance-count) (plusp instance-count))
+      (sb-thread:with-recursive-lock (*egl-ffi-lock*)
+        (let ((ctx (%ensure-egl-ctx)))
+          (when (and ctx *addr-egl-draw-instanced*)
+            (multiple-value-bind (u-sap u-count) (%pack-uniforms uniforms)
+              (zerop (%foreign-call *addr-egl-draw-instanced* sb-alien:int
+                                    (sb-sys:system-area-pointer ctx)
+                                    ((sb-alien:unsigned 32) prog-id)
+                                    ((sb-alien:unsigned 32) mesh-id)
+                                    ((sb-alien:unsigned 32) target-id)
+                                    ((sb-alien:unsigned 32) pmode)
+                                    ((sb-alien:unsigned 32) vertex-count)
+                                    ((sb-alien:unsigned 32) instance-count)
+                                    (sb-alien:single-float (float time 1.0f0))
+                                    (sb-alien:single-float (max 0.25f0 (float scale 1.0f0)))
+                                    (sb-sys:system-area-pointer u-sap)
+                                    ((sb-alien:unsigned 32) u-count)
+                                    ((sb-alien:unsigned 32) clear-flag)
+                                    (sb-alien:single-float cr)
+                                    (sb-alien:single-float cg)
+                                    (sb-alien:single-float cb)
+                                    (sb-alien:single-float ca)
+                                    ((sb-alien:unsigned 32) bmode))))))))))

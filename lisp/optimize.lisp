@@ -34,8 +34,9 @@
 (defun %ir-contains-control-or-sampler-p (ir)
   "Return true if IR contains discard, break, continue, or sampler lookups."
   (etypecase ir
-    ((or ir-lit ir-var) nil)
-    ((or ir-discard ir-break ir-continue) t)
+    ((or ir-lit ir-var ir-buf-len) nil)
+    ((or ir-discard ir-break ir-continue ir-barrier ir-atomic) t)
+    (ir-buf-ref (%ir-contains-control-or-sampler-p (ir-buf-ref-index-ir ir)))
     (ir-unary (%ir-contains-control-or-sampler-p (ir-unary-arg ir)))
     (ir-binary (or (%ir-contains-control-or-sampler-p (ir-binary-left ir))
                    (%ir-contains-control-or-sampler-p (ir-binary-right ir))))
@@ -68,8 +69,9 @@
       (return-from %ir-fn-pure-p nil))
     (labels ((walk (node)
                (etypecase node
-                 ((or ir-lit ir-var) t)
-                 (ir-discard nil)
+                 ((or ir-lit ir-var ir-buf-len) t)
+                 ((or ir-discard ir-barrier ir-atomic) nil)
+                 (ir-buf-ref (walk (ir-buf-ref-index-ir node)))
                  ((or ir-break ir-continue) t)
                  (ir-unary (walk (ir-unary-arg node)))
                  (ir-binary (and (walk (ir-binary-left node))
@@ -98,8 +100,9 @@
 (defun %ir-expr-pure-p (ir &optional fn-table)
   "Return true if IR has no mutations, control jumps, discard, or sampler reads."
   (etypecase ir
-    ((or ir-lit ir-var) t)
-    ((or ir-set ir-discard ir-break ir-continue ir-for ir-while) nil)
+    ((or ir-lit ir-var ir-buf-len) t)
+    ((or ir-set ir-discard ir-break ir-continue ir-for ir-while ir-barrier ir-atomic) nil)
+    (ir-buf-ref nil)
     (ir-unary (%ir-expr-pure-p (ir-unary-arg ir) fn-table))
     (ir-binary (and (%ir-expr-pure-p (ir-binary-left ir) fn-table)
                     (%ir-expr-pure-p (ir-binary-right ir) fn-table)))
@@ -125,11 +128,14 @@
   (labels ((mark-target (target)
              (etypecase target
                (ir-var (setf (gethash (ir-var-glsl-name target) tbl) t))
+               (ir-buf-ref (walk (ir-buf-ref-index-ir target)))
                (ir-swizzle (mark-target (ir-swizzle-expr target)))))
            (walk (node)
              (when node
                (etypecase node
-                 ((or ir-lit ir-var ir-break ir-continue ir-discard) nil)
+                 ((or ir-lit ir-var ir-break ir-continue ir-discard ir-buf-len ir-barrier) nil)
+                 (ir-buf-ref (walk (ir-buf-ref-index-ir node)))
+                 (ir-atomic (walk (ir-atomic-target-ir node)) (walk (ir-atomic-val-ir node)))
                  (ir-unary (walk (ir-unary-arg node)))
                  (ir-binary (walk (ir-binary-left node)) (walk (ir-binary-right node)))
                  (ir-ctor (mapc #'walk (ir-ctor-args node)))
@@ -153,7 +159,9 @@
   (labels ((walk (node)
              (when node
                (etypecase node
-                 ((or ir-lit ir-break ir-continue ir-discard) nil)
+                 ((or ir-lit ir-break ir-continue ir-discard ir-buf-len ir-barrier) nil)
+                 (ir-buf-ref (walk (ir-buf-ref-index-ir node)))
+                 (ir-atomic (walk (ir-atomic-target-ir node)) (walk (ir-atomic-val-ir node)))
                  (ir-var (setf (gethash (ir-var-glsl-name node) tbl) t))
                  (ir-unary (walk (ir-unary-arg node)))
                  (ir-binary (walk (ir-binary-left node)) (walk (ir-binary-right node)))
@@ -178,7 +186,10 @@
   (if (null ir)
       0
       (1+ (etypecase ir
-            ((or ir-lit ir-var ir-break ir-continue ir-discard) 0)
+            ((or ir-lit ir-var ir-break ir-continue ir-discard ir-buf-len ir-barrier) 0)
+            (ir-buf-ref (%ir-node-count (ir-buf-ref-index-ir ir)))
+            (ir-atomic (+ (%ir-node-count (ir-atomic-target-ir ir))
+                          (%ir-node-count (ir-atomic-val-ir ir))))
             (ir-unary (%ir-node-count (ir-unary-arg ir)))
             (ir-binary (+ (%ir-node-count (ir-binary-left ir))
                           (%ir-node-count (ir-binary-right ir))))
@@ -486,9 +497,28 @@ reduction, and dead-binding/statement elimination on IR."
            ((null (cdr kept)) (first kept))
            (t (make-ir-progn :type (ir-node-type ir) :forms kept))))))
     (ir-set
-     (make-ir-set :type (ir-node-type ir)
-                  :target (ir-set-target ir)
-                  :value (%opt-fold-ir (ir-set-value ir) :ctx ctx :fn-table fn-table)))
+     (let ((tgt (ir-set-target ir)))
+       (make-ir-set :type (ir-node-type ir)
+                    :target (cond
+                              ((ir-buf-ref-p tgt)
+                               (make-ir-buf-ref :type (ir-node-type tgt)
+                                                :buf-key (ir-buf-ref-buf-key tgt)
+                                                :buf-glsl (ir-buf-ref-buf-glsl tgt)
+                                                :index-ir (%opt-fold-ir (ir-buf-ref-index-ir tgt) :ctx ctx :fn-table fn-table)))
+                              (t tgt))
+                    :value (%opt-fold-ir (ir-set-value ir) :ctx ctx :fn-table fn-table))))
+    (ir-buf-ref
+     (make-ir-buf-ref :type (ir-node-type ir)
+                      :buf-key (ir-buf-ref-buf-key ir)
+                      :buf-glsl (ir-buf-ref-buf-glsl ir)
+                      :index-ir (%opt-fold-ir (ir-buf-ref-index-ir ir) :ctx ctx :fn-table fn-table)))
+    ((or ir-buf-len ir-barrier) ir)
+    (ir-atomic
+     (make-ir-atomic :type (ir-node-type ir)
+                     :op (ir-atomic-op ir)
+                     :glsl-name (ir-atomic-glsl-name ir)
+                     :target-ir (%opt-fold-ir (ir-atomic-target-ir ir) :ctx ctx :fn-table fn-table)
+                     :val-ir (%opt-fold-ir (ir-atomic-val-ir ir) :ctx ctx :fn-table fn-table)))
     (ir-if
      (let ((test (%opt-fold-ir (ir-if-test ir) :ctx ctx :fn-table fn-table))
            (then (%opt-fold-ir (ir-if-then-branch ir) :ctx ctx :fn-table fn-table))
