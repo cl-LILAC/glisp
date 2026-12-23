@@ -7,6 +7,8 @@
     :serial t
     :components
     ((:file "compiler")
+     (:file "optimize")
+     (:file "cpu")
      (:file "library")))))
 
 (asdf:defsystem "glisp/egl"

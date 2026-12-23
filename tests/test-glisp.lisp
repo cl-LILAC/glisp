@@ -646,6 +646,97 @@
       (sb-sys:with-pinned-objects (buf)
         (zerop (scalar-draw-bytes (sb-sys:vector-sap buf))))))
 
+  ;; -------------------------------------------------------------------------
+  ;; 7c. IR Optimizer, Uniform Hoisting & Zero-Cons SRA Backend Verification
+  ;; -------------------------------------------------------------------------
+  (check "All 6 built-in shaders allocate zero bytes in render-to-sap with full palette uniforms"
+    (let ((buf (make-array (* 32 32 4) :element-type '(unsigned-byte 8)))
+          (pal (sh:make-palette-uniforms))
+          (names '(:litho-archival :motif-woven-sheen :aurora-wave
+                   :cadr-blueprint :plasma-prism :litho-bevel-sheen)))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf)))
+          (every (lambda (name)
+                   (sh:render-to-sap name sap 32 32 128 :time 1.0f0 :uniforms pal)
+                   (when (fboundp 'sb-vm::close-thread-alloc-region)
+                     (sb-vm::close-thread-alloc-region))
+                   (let ((b0 (sb-ext:get-bytes-consed)))
+                     (dotimes (i 8)
+                       (sh:render-to-sap name sap 32 32 128 :time 1.0f0 :uniforms pal))
+                     (when (fboundp 'sb-vm::close-thread-alloc-region)
+                       (sb-vm::close-thread-alloc-region))
+                     (zerop (- (sb-ext:get-bytes-consed) b0))))
+                 names)))))
+
+  (check "IR optimizer folds constants, eliminates dead bindings, reduces swizzle-of-ctor & pow(x,16)"
+    (multiple-value-bind (glsl)
+        (sh:compile-shader-glsl
+         '((let* ((dead-val (+ 1.0 2.0))
+                  (c (vec3 (pow (.x uv) 16.0)
+                           (+ (.y uv) 0.0)
+                           (* (if t (.x uv) (.y uv)) 1.0))))
+             (vec4 (.rgb (vec4 c 1.0)) 1.0)))
+         :premultiply nil)
+      (and (null (search "dead_val" glsl))
+           (null (search "pow(" glsl))
+           (null (search "+ 0.0" glsl))
+           (null (search "* 1.0" glsl))
+           (null (search ".rgb" glsl)))))
+
+  (check "SRA handles atomic self-swizzle swap, mat3/mat4 inverse, and changing hoisted uniforms"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-sra-edge
+            (:title \"SRA Edge\" :kind :effect
+             :uniforms ((u-gain :float :default 1.0)))
+            (let* ((v (vec2 0.25 0.75))
+                   (m4 (mat4 2.0 0.0 0.0 0.0
+                             0.0 4.0 0.0 0.0
+                             0.0 0.0 5.0 0.0
+                             1.0 2.0 3.0 1.0))
+                   (id (* m4 (inverse m4)))
+                   (iv (* id (vec4 0.2 0.4 0.6 0.8)))
+                   (h (* (cos (* u-time u-gain)) 0.5)))
+              (setf (.xy v) (.yx v))
+              (vec4 (.x v) (.y v) (+ (.z iv) (* 0.0 (.x iv))) (+ 0.5 h))))")
+      (unwind-protect
+           (let ((b0 (sh:render-to-octets prog 4 4 :time 0.0f0 :uniforms '((:u-gain . 1.0)) :format :rgba))
+                 (b1 (sh:render-to-octets prog 4 4 :time 3.1415927f0 :uniforms '((:u-gain . 1.0)) :format :rgba)))
+             (multiple-value-bind (r0 g0 bl0 a0) (%read-rgba-octet b0 4 1 1)
+               (multiple-value-bind (r1 g1 bl1 a1) (%read-rgba-octet b1 4 1 1)
+                 (declare (ignore r1 g1 bl1))
+                 (multiple-value-bind (er eg eb ea) (sh:shader-eval-cpu prog 0.5 0.5 4 4 0.0f0 1.0f0 '((:u-gain . 1.0)))
+                   (and ok (null err)
+                        ;; (.xy v) swapped from (0.25, 0.75) -> (0.75, 0.25)
+                        (<= (abs (- r0 191)) 1)
+                        (<= (abs (- g0 64)) 1)
+                        ;; (M4 * inv(M4) * vec4(0.2 0.4 0.6 0.8)).z == 0.6 -> 153
+                        (<= (abs (- bl0 153)) 1)
+                        ;; Hoisted cos(0)=1 -> a0=1.0 (255); cos(pi)=-1 -> a1=0.0 (0)
+                        (= a0 255)
+                        (= a1 0)
+                        ;; shader-eval-cpu matches render-to-octets
+                        (< (abs (- er 0.75f0)) 0.01f0)
+                        (< (abs (- eg 0.25f0)) 0.01f0)
+                        (< (abs (- eb 0.6f0)) 0.01f0)
+                        (< (abs (- ea 1.0f0)) 0.01f0))))))
+        (sh:remove-shader :test-sra-edge))))
+
+  (check "Fault Guard preserves render-to-sap output on compile error and updates on recovery"
+    (unwind-protect
+         (multiple-value-bind (p1 ok1)
+             (sh:compile-shader-from-string "(vec4 0.2 0.4 0.8 1.0)" :name :test-fg-sap)
+           (sh:compile-shader-from-string "(vec3 1.0 0.0 0.0)" :name :test-fg-sap)
+           (let ((b-fault (sh:render-to-octets p1 4 4 :format :rgba)))
+             (sh:compile-shader-from-string "(vec4 0.8 0.2 0.1 1.0)" :name :test-fg-sap)
+             (let ((b-rec (sh:render-to-octets p1 4 4 :format :rgba)))
+               (multiple-value-bind (rf gf bf af) (%read-rgba-octet b-fault 4 0 0)
+                 (multiple-value-bind (rr gr br ar) (%read-rgba-octet b-rec 4 0 0)
+                   (and ok1
+                        (<= (abs (- rf 51)) 1) (<= (abs (- gf 102)) 1) (<= (abs (- bf 204)) 1) (= af 255)
+                        (<= (abs (- rr 204)) 1) (<= (abs (- gr 51)) 1) (<= (abs (- br 26)) 1) (= ar 255)))))))
+      (sh:remove-shader :test-fg-sap)))
+
   (check "Every external symbol of #:GLISP carries a non-empty docstring"
     (let ((pkg (find-package '#:glisp))
           (missing nil)

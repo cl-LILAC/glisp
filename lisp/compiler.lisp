@@ -72,7 +72,8 @@
 
 (in-package #:glisp)
 
-(declaim (ftype function %analyze-form %analyze-body %emit-glsl-stmt))
+(declaim (ftype function %analyze-form %analyze-body %emit-glsl-stmt
+                         %optimize-ir %compile-shader-cpu-backends))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Conditions & Structured Diagnostics
@@ -162,6 +163,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
    (glsl          :initarg :glsl          :initform ""  :accessor shader-glsl)
    (glsl-cache    :initarg :glsl-cache    :initform nil :accessor %shader-glsl-cache)
    (cpu-fn        :initarg :cpu-fn        :initform nil :accessor shader-cpu-fn)
+   (cpu-sap-fn    :initarg :cpu-sap-fn    :initform nil :accessor %shader-cpu-sap-fn)
    (revision      :initarg :revision      :initform 1   :accessor shader-revision)
    (last-error    :initarg :last-error    :initform nil :accessor shader-last-error)
    (faulted-p     :initarg :faulted-p     :initform nil :accessor shader-faulted-p))
@@ -2682,6 +2684,7 @@ Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-
       (unless (eq (ir-node-type root-ir) :vec4)
         (%compile-error forms "Fragment shader body must return :VEC4, got ~S"
                         (ir-node-type root-ir)))
+      (setf root-ir (%optimize-ir root-ir ctx))
       (let ((glsl (%emit-glsl-program root-ir ctx u-specs :premultiply premultiply)))
         (values glsl u-specs (cons root-ir ctx))))))
 
@@ -2745,7 +2748,8 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
          (src-str (or source-string (%format-shader-source src-form))))
     (multiple-value-bind (glsl u-specs ast-pair)
         (compile-shader-glsl body-forms :uniforms uniforms)
-      (let ((cpu-fn (%compile-shader-cpu-fn (car ast-pair) (cdr ast-pair) u-specs)))
+      (multiple-value-bind (cpu-fn cpu-sap-fn)
+          (%compile-shader-cpu-backends (car ast-pair) (cdr ast-pair) u-specs)
         (if existing
             (progn
               (setf (shader-title existing) title
@@ -2759,6 +2763,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
                     (shader-glsl existing) glsl
                     (%shader-glsl-cache existing) nil
                     (shader-cpu-fn existing) cpu-fn
+                    (%shader-cpu-sap-fn existing) cpu-sap-fn
                     (shader-last-error existing) nil
                     (shader-faulted-p existing) nil)
               (incf (shader-revision existing))
@@ -2776,6 +2781,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
                                        :glsl glsl
                                        :glsl-cache nil
                                        :cpu-fn cpu-fn
+                                       :cpu-sap-fn cpu-sap-fn
                                        :revision 1
                                        :last-error nil
                                        :faulted-p nil)))
@@ -3014,7 +3020,8 @@ The caller must provide room for the offset, padded rows and final row of pixels
     (unless (and (sb-sys:system-area-pointer-p sap)
                  (not (sb-sys:sap= sap (sb-sys:int-sap 0))))
       (error "RENDER-TO-SAP requires a non-null SB-SYS:SYSTEM-AREA-POINTER, got ~S" sap))
-    (let* ((fn (shader-cpu-fn prog))
+    (let* ((sap-fn (%shader-cpu-sap-fn prog))
+           (fn (shader-cpu-fn prog))
            (pw (the fixnum (truncate width)))
            (ph (the fixnum (truncate height)))
            (st (the fixnum (truncate stride)))
@@ -3031,6 +3038,9 @@ The caller must provide room for the offset, padded rows and final row of pixels
       (when (and (plusp pw) (plusp ph))
         (when (< st (the fixnum (ash pw 2)))
           (error "Stride ~D is smaller than WIDTH*4 (~D)" st (ash pw 2)))
+        (when sap-fn
+          (return-from render-to-sap
+            (funcall (the function sap-fn) sap pw ph st byte-offset ds premul-bgra-p tf sf uniforms)))
         (if (= ds 1)
             (loop for py fixnum from 0 below ph do
               (let ((row-off (the fixnum (+ byte-offset (* py st))))
