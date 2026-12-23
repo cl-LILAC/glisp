@@ -668,6 +668,18 @@
                      (zerop (- (sb-ext:get-bytes-consed) b0))))
                  names)))))
 
+  (check "GLSL literals preserve the single-float value, including optimized reciprocals"
+    (let ((*read-eval* nil) (*read-default-float-format* 'single-float))
+      (and
+       (loop for n from 1 to 1024
+             for x = (/ 1.0f0 n)
+             always (eql x (read-from-string (sh::%format-glsl-float x))))
+       (loop for x in '(0.0f0 -0.0f0 1.0f0 1.0012345f-5 -0.29998025f0 1.0f-8 1234.5678f0 1.0f7)
+             for text = (sh::%format-glsl-float x)
+             always (and (position #\. text)
+                         (every (lambda (c) (find c "0123456789+-.eE")) text)
+                         (= x (read-from-string text)))))))
+
   (check "IR optimizer folds constants, eliminates dead bindings, reduces swizzle-of-ctor & pow(x,16)"
     (multiple-value-bind (glsl)
         (sh:compile-shader-glsl

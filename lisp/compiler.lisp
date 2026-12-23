@@ -432,15 +432,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                         (if (find c "dDfFsSlLE") #\e c))
               s)))
       (t
-       (let* ((raw (format nil "~,7F" f))
-              (dot (position #\. raw)))
-         (if (null dot)
-             (concatenate 'string raw ".0")
-             (let ((end (length raw)))
-               (loop while (and (> end (+ dot 2))
-                                (char= (char raw (1- end)) #\0))
-                     do (decf end))
-               (subseq raw 0 end))))))))
+       ;; Let the float printer choose enough digits to recover F. Seven
+       ;; fractional digits round the optimizer's 1/3 down to 0.3333333,
+       ;; putting floor(3 * reciprocal) in the wrong texture row.
+       (format nil "~F" f)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Typed IR Nodes

@@ -358,6 +358,20 @@ void main() {
                       (> (nth-value 0 (octets-stats octets 32 24)) 4))))
              names)))
 
+  (check "Division by three followed by FLOOR selects three texels per row"
+    ;; In the optimized IR the divisor becomes a single-float reciprocal.
+    ;; Emitting 0.3333333 makes texels 3, 6 and 9 land in the previous row.
+    (loop for version in '(:es100 :es300) always
+      (let ((prog (egl:egl-compile
+                   (sh:compile-shader-glsl
+                    '((let* ((i (floor (.x frag-coord))) (row (floor (/ i 3.0))))
+                        (vec4 (/ row 255.0) 0.0 0.0 1.0)))
+                    :version version :precision :highp))))
+        (unwind-protect
+             (let ((rgba (and prog (egl:egl-render-to-octets prog 12 1 :format :rgba))))
+               (and rgba (loop for i below 12 always (= (floor i 3) (aref rgba (* i 4))))))
+          (when prog (egl:egl-destroy-program prog))))))
+
   (check "Highp sampler preserves the low byte of a two-channel position"
     ;; Adjacent texels vary the coarse byte. A reduced-precision texture
     ;; lookup can lose fractional bits even in otherwise highp arithmetic.
