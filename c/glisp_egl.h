@@ -18,13 +18,25 @@ typedef enum glisp_uniform_kind {
     GLISP_UNIFORM_BOOL  = 7,
     GLISP_UNIFORM_IVEC2 = 8,
     GLISP_UNIFORM_IVEC3 = 9,
-    GLISP_UNIFORM_IVEC4 = 10
+    GLISP_UNIFORM_IVEC4 = 10,
+    GLISP_UNIFORM_UINT  = 11,
+    GLISP_UNIFORM_UVEC2 = 12,
+    GLISP_UNIFORM_UVEC3 = 13,
+    GLISP_UNIFORM_UVEC4 = 14
 } glisp_uniform_kind_t;
 
 typedef enum glisp_tex_filter {
     GLISP_FILTER_NEAREST = 0,
     GLISP_FILTER_LINEAR  = 1
 } glisp_tex_filter_t;
+
+typedef enum glisp_tex_format {
+    GLISP_FMT_RGBA8   = 0,
+    GLISP_FMT_RGBA16F = 1,
+    GLISP_FMT_RGBA32F = 2,
+    GLISP_FMT_R32F    = 3,
+    GLISP_FMT_RG16F   = 4
+} glisp_tex_format_t;
 
 /* Fixed 32-byte uniform descriptor matching the SBCL FFI packing layout. */
 typedef struct glisp_uniform {
@@ -34,36 +46,71 @@ typedef struct glisp_uniform {
     union {
         float    f[4];
         int32_t  i[4];
+        uint32_t u[4];
         uint64_t tex_handle;
     } v;                   /* offset 16..31 */
 } glisp_uniform_t;
+
+/* Fixed 32-byte DMA-BUF export descriptor for zero-copy compositor/Wayland handoff. */
+typedef struct glisp_dmabuf_info {
+    int32_t  fd;           /* offset 0  (caller owns fd; close() when finished) */
+    int32_t  fourcc;       /* offset 4  */
+    int32_t  stride;       /* offset 8  */
+    int32_t  offset;       /* offset 12 */
+    uint64_t modifier;     /* offset 16 */
+    uint32_t width;        /* offset 24 */
+    uint32_t height;       /* offset 28 */
+} glisp_dmabuf_info_t;
 
 #if !defined(__cplusplus)
 _Static_assert(sizeof(glisp_uniform_t) == 32, "glisp_uniform_t must be 32 bytes");
 _Static_assert(offsetof(glisp_uniform_t, kind) == 8, "glisp_uniform_t.kind offset must be 8");
 _Static_assert(offsetof(glisp_uniform_t, v) == 16, "glisp_uniform_t.v offset must be 16");
+_Static_assert(sizeof(glisp_dmabuf_info_t) == 32, "glisp_dmabuf_info_t must be 32 bytes");
+_Static_assert(offsetof(glisp_dmabuf_info_t, modifier) == 16, "glisp_dmabuf_info_t.modifier offset must be 16");
 #endif
 
 typedef struct glisp_egl_ctx glisp_egl_ctx_t;
 
+/* Lifecycle & capability queries */
 glisp_egl_ctx_t *glisp_egl_create(char *err_buf, uint32_t err_cap);
 void             glisp_egl_destroy(glisp_egl_ctx_t *ctx);
 int              glisp_egl_info(glisp_egl_ctx_t *ctx, char *out_buf, uint32_t cap);
 int              glisp_egl_is_gles3(glisp_egl_ctx_t *ctx);
+int              glisp_egl_has_float_targets(glisp_egl_ctx_t *ctx);
+int              glisp_egl_has_dmabuf_export(glisp_egl_ctx_t *ctx);
+int              glisp_egl_has_program_binary(glisp_egl_ctx_t *ctx);
 
+/* Nestable batch scope: holds EGL context & FP guard across multi-pass frames. */
+int              glisp_egl_begin_batch(glisp_egl_ctx_t *ctx);
+void             glisp_egl_end_batch(glisp_egl_ctx_t *ctx);
+
+/* Shader compilation & program binary cache */
 uint32_t         glisp_egl_compile(glisp_egl_ctx_t *ctx, const char *frag_glsl,
                                    char *err_buf, uint32_t err_cap);
 void             glisp_egl_program_destroy(glisp_egl_ctx_t *ctx, uint32_t prog_id);
+int              glisp_egl_get_program_binary(glisp_egl_ctx_t *ctx, uint32_t prog_id,
+                                              uint32_t *out_format,
+                                              uint8_t *out_buf, uint32_t buf_cap);
+uint32_t         glisp_egl_load_program_binary(glisp_egl_ctx_t *ctx, uint32_t format,
+                                               const uint8_t *bin, uint32_t bin_len);
 
+/* Persistent & float textures */
 uint32_t         glisp_egl_create_texture(glisp_egl_ctx_t *ctx,
                                           uint32_t width, uint32_t height,
                                           uint32_t filter);
+uint32_t         glisp_egl_create_texture_ex(glisp_egl_ctx_t *ctx,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t filter, uint32_t format);
 int              glisp_egl_update_texture_bgra(glisp_egl_ctx_t *ctx, uint32_t tex_id,
                                                uint32_t width, uint32_t height,
                                                const uint8_t *bgra_premul, uint32_t stride);
 int              glisp_egl_update_texture_rgba(glisp_egl_ctx_t *ctx, uint32_t tex_id,
                                                uint32_t width, uint32_t height,
                                                const uint8_t *rgba, uint32_t stride);
+int              glisp_egl_update_texture_f32(glisp_egl_ctx_t *ctx, uint32_t tex_id,
+                                              uint32_t width, uint32_t height,
+                                              uint32_t format, const float *data);
 void             glisp_egl_texture_set_filter(glisp_egl_ctx_t *ctx, uint32_t tex_id,
                                               uint32_t filter);
 uint32_t         glisp_egl_upload_texture_bgra(glisp_egl_ctx_t *ctx,
@@ -74,21 +121,40 @@ uint32_t         glisp_egl_upload_texture_rgba(glisp_egl_ctx_t *ctx,
                                                const uint8_t *rgba, uint32_t stride);
 void             glisp_egl_texture_destroy(glisp_egl_ctx_t *ctx, uint32_t tex_id);
 
-/* Explicit offscreen FBO targets for multi-pass and ping-pong feedback pipelines. */
+/* Explicit offscreen FBO targets (multi-pass, ping-pong, float FBOs, MRT, mipmaps) */
 uint32_t         glisp_egl_target_create(glisp_egl_ctx_t *ctx,
                                          uint32_t width, uint32_t height,
                                          uint32_t filter);
+uint32_t         glisp_egl_target_create_ex(glisp_egl_ctx_t *ctx,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t filter, uint32_t format,
+                                            uint32_t mipmaps, uint32_t num_attachments);
 void             glisp_egl_target_destroy(glisp_egl_ctx_t *ctx, uint32_t target_id);
 uint32_t         glisp_egl_target_texture(glisp_egl_ctx_t *ctx, uint32_t target_id);
+uint32_t         glisp_egl_target_texture_at(glisp_egl_ctx_t *ctx, uint32_t target_id,
+                                             uint32_t attachment_idx);
+int              glisp_egl_target_generate_mipmaps(glisp_egl_ctx_t *ctx, uint32_t target_id);
+int              glisp_egl_target_export_dmabuf(glisp_egl_ctx_t *ctx, uint32_t target_id,
+                                                uint32_t attachment_idx,
+                                                glisp_dmabuf_info_t *out_info);
 int              glisp_egl_render_to_target(glisp_egl_ctx_t *ctx, uint32_t prog_id,
                                             uint32_t target_id,
                                             float time_sec, float scale,
                                             const glisp_uniform_t *uniforms,
                                             uint32_t uniform_count);
+
+/* Synchronous, async PBO, and float32 target readbacks */
 int              glisp_egl_readback_target_bgra(glisp_egl_ctx_t *ctx, uint32_t target_id,
                                                 uint8_t *out_bgra, uint32_t out_stride);
 int              glisp_egl_readback_target_rgba(glisp_egl_ctx_t *ctx, uint32_t target_id,
                                                 uint8_t *out_rgba, uint32_t out_stride);
+int              glisp_egl_readback_target_async_bgra(glisp_egl_ctx_t *ctx, uint32_t target_id,
+                                                      uint8_t *out_bgra, uint32_t out_stride);
+int              glisp_egl_readback_target_async_rgba(glisp_egl_ctx_t *ctx, uint32_t target_id,
+                                                      uint8_t *out_rgba, uint32_t out_stride);
+int              glisp_egl_readback_target_f32(glisp_egl_ctx_t *ctx, uint32_t target_id,
+                                               uint32_t attachment_idx,
+                                               float *out_rgba_f32, uint32_t out_floats);
 
 /* Single-pass convenience render + readback (reuses internal scratch FBO). */
 int              glisp_egl_render_bgra(glisp_egl_ctx_t *ctx, uint32_t prog_id,

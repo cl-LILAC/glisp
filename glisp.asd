@@ -20,4 +20,5 @@
   ((:module "lisp"
     :serial t
     :components
-    ((:file "egl")))))
+    ((:file "egl")
+     (:file "graph")))))

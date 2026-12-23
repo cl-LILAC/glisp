@@ -55,6 +55,18 @@
   "Cosine gradient palette: a + b * cos(2*pi*(c*phase + d))."
   (+ a (* b (cos (* 6.2831853 (+ (* c phase) d))))))
 
+(define-shader-fn pcg-hash ((v :uint)) :uint
+  "Fast trig-free 32-bit unsigned PCG hash (ES 3.00 / CPU bit-exact)."
+  (let* ((state (+ (* v (uint 747796405)) (uint 2891336453)))
+         (word (* (bit-xor (shr state (+ (shr state (uint 28)) (uint 4))) state)
+                  (uint 277803737))))
+    (bit-xor (shr word (uint 22)) word)))
+
+(define-shader-fn pcg-hash21 ((p :uvec2)) :float
+  "Fast trig-free 2D unsigned integer hash returning a float in [0, 1]."
+  (* (float (pcg-hash (bit-xor (.x p) (pcg-hash (.y p)))))
+     2.3283064e-10))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Built-in Procedural Backdrop, Effect & Surface Finish Shaders
 ;;; ---------------------------------------------------------------------------

@@ -19,7 +19,11 @@
                  %sf-div %sf-sqrt %sf-inversesqrt %sf-sin %sf-cos %sf-tan
                  %sf-asin %sf-acos %sf-atan1 %sf-atan2 %sf-sinh %sf-cosh %sf-tanh
                  %sf-exp %sf-exp2 %sf-log %sf-log2 %sf-pow
-                 %sf-radians %sf-degrees %si-div %si-mod %si-sign %si-clamp))
+                 %sf-radians %sf-degrees %si-div %si-mod %si-sign %si-clamp
+                 %su-add %su-sub %su-mul %su-div %su-mod %su-clamp
+                 %su-and %su-or %su-xor %su-not %su-shl %su-shr
+                 %si-and %si-or %si-xor %si-not %si-shl %si-shr
+                 %sf-bits-to-uint %su-bits-to-float %sf-bits-to-int %si-bits-to-float))
 
 (defun %sf-floor (x)
   (declare (type single-float x) (optimize (speed 3) (safety 0)))
@@ -178,6 +182,95 @@
   (declare (type fixnum x lo hi) (optimize (speed 3) (safety 0)))
   (max lo (min hi x)))
 
+(defun %su-add (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (+ a b)))
+
+(defun %su-sub (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (- a b)))
+
+(defun %su-mul (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (* a b)))
+
+(defun %su-div (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (if (zerop b) 0 (the (unsigned-byte 32) (truncate a b))))
+
+(defun %su-mod (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (if (zerop b) 0 (the (unsigned-byte 32) (rem a b))))
+
+(defun %su-clamp (x lo hi)
+  (declare (type (unsigned-byte 32) x lo hi) (optimize (speed 3) (safety 0)))
+  (max lo (min hi x)))
+
+(defun %su-and (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 32) (logand a b)))
+
+(defun %su-or (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 32) (logior a b)))
+
+(defun %su-xor (a b)
+  (declare (type (unsigned-byte 32) a b) (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 32) (logxor a b)))
+
+(defun %su-not (a)
+  (declare (type (unsigned-byte 32) a) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (lognot a)))
+
+(defun %su-shl (a s)
+  (declare (type (unsigned-byte 32) a) (type fixnum s) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (ash a (the (unsigned-byte 5) (logand s 31)))))
+
+(defun %su-shr (a s)
+  (declare (type (unsigned-byte 32) a) (type fixnum s) (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 32) (ash a (- (the (unsigned-byte 5) (logand s 31))))))
+
+(defun %si-and (a b)
+  (declare (type fixnum a b) (optimize (speed 3) (safety 0)))
+  (the fixnum (logand a b)))
+
+(defun %si-or (a b)
+  (declare (type fixnum a b) (optimize (speed 3) (safety 0)))
+  (the fixnum (logior a b)))
+
+(defun %si-xor (a b)
+  (declare (type fixnum a b) (optimize (speed 3) (safety 0)))
+  (the fixnum (logxor a b)))
+
+(defun %si-not (a)
+  (declare (type fixnum a) (optimize (speed 3) (safety 0)))
+  (the fixnum (lognot a)))
+
+(defun %si-shl (a s)
+  (declare (type fixnum a s) (optimize (speed 3) (safety 0)))
+  (the fixnum (ash a (the (unsigned-byte 5) (logand s 31)))))
+
+(defun %si-shr (a s)
+  (declare (type fixnum a s) (optimize (speed 3) (safety 0)))
+  (the fixnum (ash a (- (the (unsigned-byte 5) (logand s 31))))))
+
+(defun %sf-bits-to-uint (x)
+  (declare (type single-float x) (optimize (speed 3) (safety 0)))
+  (ldb (byte 32 0) (sb-kernel:single-float-bits x)))
+
+(defun %su-bits-to-float (u)
+  (declare (type (unsigned-byte 32) u) (optimize (speed 3) (safety 0)))
+  (let ((signed (if (logbitp 31 u) (- u #x100000000) u)))
+    (sb-kernel:make-single-float (the (signed-byte 32) signed))))
+
+(defun %sf-bits-to-int (x)
+  (declare (type single-float x) (optimize (speed 3) (safety 0)))
+  (the fixnum (sb-kernel:single-float-bits x)))
+
+(defun %si-bits-to-float (i)
+  (declare (type fixnum i) (optimize (speed 3) (safety 0)))
+  (sb-kernel:make-single-float (the (signed-byte 32) (sb-c::mask-signed-field 32 i))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Zero-Allocation Uniform Lookup & Scalar Component Extractors
 ;;; ---------------------------------------------------------------------------
@@ -237,6 +330,10 @@
                    (e 1) (t 0))))
           ((realp val) (the fixnum (truncate val)))
           (t default-val)))))
+
+(defun %sra-extract-uint (cell idx default-val)
+  (declare (type fixnum idx) (type (unsigned-byte 32) default-val))
+  (logand #xFFFFFFFF (%sra-extract-int cell idx default-val)))
 
 (defun %sra-extract-bool (cell idx default-val)
   (declare (type fixnum idx))
@@ -309,12 +406,14 @@
   (case (%type-scalar-base ty)
     (:float 'single-float)
     (:int 'fixnum)
+    (:uint '(unsigned-byte 32))
     (otherwise 't)))
 
 (defun %sra-zero-lit (ty)
   (case (%type-scalar-base ty)
     (:float 0.0f0)
     (:int 0)
+    (:uint 0)
     (:bool nil)
     (otherwise nil)))
 
@@ -336,15 +435,23 @@
     ((eq dst-base :float)
      (ecase src-base
        (:int `(float (the fixnum ,form) 1.0f0))
+       (:uint `(float (the (unsigned-byte 32) ,form) 1.0f0))
        (:bool `(if ,form 1.0f0 0.0f0))))
     ((eq dst-base :int)
      (ecase src-base
        (:float `(the fixnum (truncate (the single-float ,form))))
+       (:uint `(the fixnum (sb-c::mask-signed-field 32 (the (unsigned-byte 32) ,form))))
+       (:bool `(if ,form 1 0))))
+    ((eq dst-base :uint)
+     (ecase src-base
+       (:float `(ldb (byte 32 0) (truncate (the single-float ,form))))
+       (:int `(ldb (byte 32 0) (the fixnum ,form)))
        (:bool `(if ,form 1 0))))
     ((eq dst-base :bool)
      (ecase src-base
        (:float `(/= (the single-float ,form) 0.0f0))
-       (:int `(not (zerop (the fixnum ,form))))))
+       (:int `(not (zerop (the fixnum ,form))))
+       (:uint `(not (zerop (the (unsigned-byte 32) ,form))))))
     (t form)))
 
 (defun %sra-atomic-p (form)
@@ -486,7 +593,8 @@
 (defun %sra-builtin-call (name res-ty arg-val-lists arg-types cont)
   "Lower a builtin IR-CALL on already-bound scalar arg lists into pure scalar Lisp forms."
   (let ((n (%sra-arity res-ty))
-        (int-p (%int-gen-type-p res-ty)))
+        (int-p (%int-gen-type-p res-ty))
+        (uint-p (%uint-gen-type-p res-ty)))
     (flet ((map1 (fn)
              (funcall cont (mapcar (lambda (x) `(,fn ,x)) (first arg-val-lists))))
            (map2 (fn)
@@ -528,10 +636,20 @@
         (:min (map2 'min))
         (:max (map2 'max))
         (:mod (map2 '%sf-mod))
-        (:imod (map2 '%si-mod))
+        (:imod (map2 (if uint-p '%su-mod '%si-mod)))
+        (:bit-and (map2 (if uint-p '%su-and '%si-and)))
+        (:bit-or  (map2 (if uint-p '%su-or  '%si-or)))
+        (:bit-xor (map2 (if uint-p '%su-xor '%si-xor)))
+        (:bit-not (map1 (if uint-p '%su-not '%si-not)))
+        (:shl     (map2 (if uint-p '%su-shl '%si-shl)))
+        (:shr     (map2 (if uint-p '%su-shr '%si-shr)))
+        (:float-bits-to-uint (map1 '%sf-bits-to-uint))
+        (:uint-bits-to-float (map1 '%su-bits-to-float))
+        (:float-bits-to-int  (map1 '%sf-bits-to-int))
+        (:int-bits-to-float  (map1 '%si-bits-to-float))
         (:pow (map2 '%sf-pow))
         (:step (map2 '%sf-step))
-        (:clamp (map3 (if int-p '%si-clamp '%sf-clamp)))
+        (:clamp (map3 (cond (uint-p '%su-clamp) (int-p '%si-clamp) (t '%sf-clamp))))
         (:mix (map3 '%sf-mix))
         (:smoothstep (map3 '%sf-smoothstep))
         (:dot
@@ -694,11 +812,13 @@ then invoke CONT with a list of their scalar value lists."
                      (%sra-lower-stmt-seq rest-forms var-map fn-map final-cont)))))))
 
 (defun %sra-lower-bindings (bindings var-map fn-map body-cont)
-  "Lower a list of IR-LET bindings (VKEY GLSL-NAME TYPE INIT-IR) into nested typed LET*."
+  "Lower a list of IR-LET bindings (VKEY GLSL-NAME TYPE INIT-IR [&optional PREC]) into nested typed LET*."
   (if (null bindings)
       (funcall body-cont var-map)
-      (destructuring-bind (vkey glsl-name ty init-ir) (first bindings)
-        (declare (ignore vkey))
+      (let* ((b (first bindings))
+             (glsl-name (second b))
+             (ty (third b))
+             (init-ir (fourth b)))
         (%sra-lower init-ir var-map fn-map
                     (lambda (init-vals)
                       (let ((syms (%sra-fresh-syms glsl-name ty))
@@ -789,16 +909,20 @@ list of scalar value expressions to CONT."
                                                                               (:gte (funcall cont (list `(>= ,(first lb) ,(first rb)))))
                                                                               (:add
                                                                                (let ((a (%sra-broadcast lb n))
-                                                                                     (b (%sra-broadcast rb n)))
-                                                                                 (funcall cont (mapcar (lambda (x y) `(+ ,x ,y)) a b))))
+                                                                                     (b (%sra-broadcast rb n))
+                                                                                     (fn (if (%uint-gen-type-p res-ty) '%su-add '+)))
+                                                                                 (funcall cont (mapcar (lambda (x y) `(,fn ,x ,y)) a b))))
                                                                               (:sub
                                                                                (let ((a (%sra-broadcast lb n))
-                                                                                     (b (%sra-broadcast rb n)))
-                                                                                 (funcall cont (mapcar (lambda (x y) `(- ,x ,y)) a b))))
+                                                                                     (b (%sra-broadcast rb n))
+                                                                                     (fn (if (%uint-gen-type-p res-ty) '%su-sub '-)))
+                                                                                 (funcall cont (mapcar (lambda (x y) `(,fn ,x ,y)) a b))))
                                                                               (:div
                                                                                (let ((a (%sra-broadcast lb n))
                                                                                      (b (%sra-broadcast rb n))
-                                                                                     (fn (if (%int-gen-type-p res-ty) '%si-div '%sf-div)))
+                                                                                     (fn (cond ((%uint-gen-type-p res-ty) '%su-div)
+                                                                                               ((%int-gen-type-p res-ty) '%si-div)
+                                                                                               (t '%sf-div))))
                                                                                  (funcall cont (mapcar (lambda (x y) `(,fn ,x ,y)) a b))))
                                                                               (:mul
                                                                                (cond
@@ -810,8 +934,9 @@ list of scalar value expressions to CONT."
                                                                                   (funcall cont (%sra-mat-mat-mul lb rb (%matrix-dim lt))))
                                                                                  (t
                                                                                   (let ((a (%sra-broadcast lb n))
-                                                                                        (b (%sra-broadcast rb n)))
-                                                                                    (funcall cont (mapcar (lambda (x y) `(* ,x ,y)) a b))))))))))))))))))))
+                                                                                        (b (%sra-broadcast rb n))
+                                                                                        (fn (if (%uint-gen-type-p res-ty) '%su-mul '*)))
+                                                                                    (funcall cont (mapcar (lambda (x y) `(,fn ,x ,y)) a b))))))))))))))))))))
 
     (ir-ctor
      (let* ((target-ty (ir-ctor-target-type ir))
@@ -1092,6 +1217,13 @@ list of scalar value expressions to CONT."
                                  (t 0))))
                    (push `(,s (%sra-extract-int ,cell ,idx ,di)) bindings)
                    (push `(type fixnum ,s) decls))))
+              ((eq base :uint)
+               (loop for s in usyms for idx from 0 do
+                 (let ((du (cond ((integerp def) (logand #xFFFFFFFF def))
+                                 ((and (arrayp def) (< idx (length def))) (logand #xFFFFFFFF (truncate (aref def idx))))
+                                 (t 0))))
+                   (push `(,s (%sra-extract-uint ,cell ,idx ,du)) bindings)
+                   (push `(type (unsigned-byte 32) ,s) decls))))
               ((eq base :bool)
                (loop for s in usyms for idx from 0 do
                  (let ((db (cond ((arrayp def) (and (< idx (length def)) (not (null (aref def idx)))))
@@ -1232,7 +1364,8 @@ helper inlining, and uniform-invariant hoisting."
                     (some (lambda (fn-ir) (%ir-contains-control-or-sampler-p (ir-fn-compiled-body-ir fn-ir)))
                           needed-fns))
                   (uv-mutated (gethash "uv" mutated))
-                  (fc-mutated (gethash "frag_coord" mutated)))
+                  (fc-mutated (gethash "frag_coord" mutated))
+                  (mrt-outputs (compile-ctx-outputs ctx)))
               (labels
                   ((emit-pixel-eval (xf-sym yf-sym uvx-sym uvy-sym frame-vmap result-cont)
                      (let ((pvmap (make-hash-table :test #'equal)))
@@ -1240,20 +1373,40 @@ helper inlining, and uniform-invariant hoisting."
                        (let* ((uv0 (if uv-mutated (gensym "UV-X") uvx-sym))
                               (uv1 (if uv-mutated (gensym "UV-Y") uvy-sym))
                               (fc0 (if fc-mutated (gensym "FC-X") xf-sym))
-                              (fc1 (if fc-mutated (gensym "FC-Y") yf-sym)))
+                              (fc1 (if fc-mutated (gensym "FC-Y") yf-sym))
+                              (out-bindings nil)
+                              (first-out-syms nil))
                          (setf (gethash "uv" pvmap) (list uv0 uv1)
                                (gethash "frag_coord" pvmap) (list fc0 fc1))
+                         (dolist (o mrt-outputs)
+                           (let* ((oglsl (second o))
+                                  (osyms (%sra-fresh-syms oglsl :vec4)))
+                             (unless first-out-syms (setf first-out-syms osyms))
+                             (setf (gethash oglsl pvmap) osyms)
+                             (dolist (s osyms)
+                               (push `(,s 0.0f0) out-bindings))))
+                         (setf out-bindings (nreverse out-bindings))
                          (let* ((body-form
-                                  (%sra-lower pixel-ir pvmap fn-map
-                                              (lambda (vals)
-                                                (destructuring-bind (r g b a) vals
-                                                  `(values (%sf-clamp ,r 0.0f0 1.0f0)
-                                                           (%sf-clamp ,g 0.0f0 1.0f0)
-                                                           (%sf-clamp ,b 0.0f0 1.0f0)
-                                                           (%sf-clamp ,a 0.0f0 1.0f0))))))
+                                  (if mrt-outputs
+                                      (%sra-lower pixel-ir pvmap fn-map
+                                                  (lambda (ignored)
+                                                    (declare (ignore ignored))
+                                                    (destructuring-bind (r g b a) first-out-syms
+                                                      `(values (%sf-clamp ,r 0.0f0 1.0f0)
+                                                               (%sf-clamp ,g 0.0f0 1.0f0)
+                                                               (%sf-clamp ,b 0.0f0 1.0f0)
+                                                               (%sf-clamp ,a 0.0f0 1.0f0)))))
+                                      (%sra-lower pixel-ir pvmap fn-map
+                                                  (lambda (vals)
+                                                    (destructuring-bind (r g b a) vals
+                                                      `(values (%sf-clamp ,r 0.0f0 1.0f0)
+                                                               (%sf-clamp ,g 0.0f0 1.0f0)
+                                                               (%sf-clamp ,b 0.0f0 1.0f0)
+                                                               (%sf-clamp ,a 0.0f0 1.0f0)))))))
                                 (mut-bindings
                                   (append (when uv-mutated `((,uv0 ,uvx-sym) (,uv1 ,uvy-sym)))
-                                          (when fc-mutated `((,fc0 ,xf-sym) (,fc1 ,yf-sym)))))
+                                          (when fc-mutated `((,fc0 ,xf-sym) (,fc1 ,yf-sym)))
+                                          out-bindings))
                                 (wrapped
                                   (if mut-bindings
                                       `(let ,mut-bindings

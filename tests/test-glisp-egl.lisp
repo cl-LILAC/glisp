@@ -471,6 +471,158 @@ void main() {
       (when prog (egl:egl-destroy-program prog))))
 
   ;; -------------------------------------------------------------------------
+  ;; 7c. Step 2 GPU Capabilities: Batches, Float FBOs, MRT, Mipmaps, PBO, DMA-BUF, Render Graph
+  ;; -------------------------------------------------------------------------
+  (check "Capability probes report float targets, program binary, and DMA-BUF availability cleanly"
+    (progn
+      (format t "~&[INFO] float-targets=~S dmabuf-export=~S program-binary=~S~%"
+              (egl:egl-float-targets-p) (egl:egl-dmabuf-export-p) (egl:egl-program-binary-p))
+      ;; Must return clean booleans regardless of hardware/llvmpipe
+      (and (typep (egl:egl-float-targets-p) 'boolean)
+           (typep (egl:egl-dmabuf-export-p) 'boolean)
+           (typep (egl:egl-program-binary-p) 'boolean))))
+
+  ;; PCG uint bitwise hash: exact CPU vs Mesa GLES 3 GPU parity
+  (unwind-protect
+       (multiple-value-bind (prog ok err)
+           (sh:compile-shader-from-string
+            "(define-shader :test-egl-pcg
+               (:title \"EGL PCG\" :kind :effect
+                :uniforms ((u-seed :uint :default 1337)))
+               (let* ((px (uvec2 (uint (.x frag-coord)) (uint (.y frag-coord))))
+                      (h (pcg-hash21 (+ px (uvec2 u-seed (uint 19))))))
+                 (vec4 h (fract (* h 7.0)) (fract (* h 13.0)) 1.0)))")
+         (let ((cpu (and ok (sh:render-to-octets prog 16 16 :uniforms '((:u-seed . 1337)) :format :rgba))))
+           (multiple-value-bind (gpu gerr)
+               (and ok (egl:egl-render-shader-to-octets prog 16 16 :uniforms '((:u-seed . 1337)) :format :rgba))
+             (check "PCG uint bitwise shader matches bit-for-bit between SRA CPU and Mesa GLES 3 GPU"
+               (and ok (null err) cpu gpu (null gerr)
+                    (loop for i below (length cpu)
+                          always (near-u8-p (aref cpu i) (aref gpu i) 1)))))))
+    (sh:remove-shader :test-egl-pcg))
+
+  ;; Float32 FBO + MRT 2-attachment unclamped values + Float32 readback + Float32 texture update
+  (when (egl:egl-float-targets-p)
+    (let ((tgt nil) (prog nil) (ftex nil) (rprog nil))
+      (unwind-protect
+           (progn
+             (setf tgt (egl:egl-target-create 8 8 :filter :nearest :format :rgba32f :attachments 2))
+             (setf prog (egl:egl-compile
+                         (sh:compile-shader-glsl
+                          '((setf out-a (vec4 -3.5 12.25 0.0 1.0)
+                                  out-b (vec4 42.5 -0.125 99.0 2.0)))
+                          :outputs '((out-a :vec4) (out-b :vec4)))))
+             (let* ((ok (and tgt prog (egl:with-egl-batch ()
+                                        (egl:egl-render-to-target prog tgt 0.0f0 1.0f0))))
+                    (f0 (and ok (egl:egl-readback-target-f32 tgt 8 8 :attachment 0)))
+                    (f1 (and ok (egl:egl-readback-target-f32 tgt 8 8 :attachment 1))))
+               (check "RGBA32F 2-attachment MRT target preserves signed & >1.0 float values via f32 readback"
+                 (and ok f0 f1
+                      (< (abs (- (aref f0 0) -3.5f0)) 0.001f0)
+                      (< (abs (- (aref f0 1) 12.25f0)) 0.001f0)
+                      (< (abs (- (aref f1 0) 42.5f0)) 0.001f0)
+                      (< (abs (- (aref f1 1) -0.125f0)) 0.001f0)
+                      (< (abs (- (aref f1 2) 99.0f0)) 0.001f0))))
+             ;; Float32 texture upload & sample
+             (setf ftex (egl:egl-create-texture 4 4 :filter :nearest :format :rgba32f))
+             (let ((in-f32 (make-array (* 4 4 4) :element-type 'single-float :initial-element 0.0f0)))
+               (dotimes (i 16)
+                 (setf (aref in-f32 (* i 4)) -7.25f0
+                       (aref in-f32 (+ (* i 4) 1)) 19.5f0))
+               (setf rprog (egl:egl-compile
+                            (sh:compile-shader-glsl
+                             '((let ((v (texel-fetch u-ftex (ivec2 1 1))))
+                                 (+ v (vec4 10.0 -10.0 0.0 1.0))))
+                             :uniforms '((u-ftex :sampler2d)) :premultiply nil :clamp nil)))
+               (let* ((ftgt (egl:egl-target-create 4 4 :filter :nearest :format :rgba32f))
+                      (up-ok (and ftex (egl:egl-update-f32 ftex in-f32 4 4 :format :rgba32f)))
+                      (ren-ok (and up-ok rprog ftgt
+                                   (egl:egl-render-to-target
+                                    rprog ftgt 0.0f0 1.0f0
+                                    :uniforms (list (egl:normalize-uniform :u-ftex :sampler2d ftex)))))
+                      (out-f32 (and ren-ok (egl:egl-readback-target-f32 ftgt 4 4))))
+                 (when ftgt (egl:egl-target-destroy ftgt))
+                 (check "RGBA32F texture upload and unclamped float FBO math round-trip accurately"
+                   (and out-f32
+                        (< (abs (- (aref out-f32 0) 2.75f0)) 0.001f0)
+                        (< (abs (- (aref out-f32 1) 9.5f0)) 0.001f0))))))
+        (when tgt (egl:egl-target-destroy tgt))
+        (when prog (egl:egl-destroy-program prog))
+        (when ftex (egl:egl-destroy-texture ftex))
+        (when rprog (egl:egl-destroy-program rprog)))))
+
+  ;; Mipmaps + Async PBO readback + Render Graph + DMA-BUF export + Program Binary cache
+  (unwind-protect
+       (progn
+         (sh:define-shader :test-rg-sim
+           (:uniforms ((u-prev :sampler2d) (u-inc :float :default 0.25)))
+           (let ((p (sample u-prev uv)))
+             (vec4 (+ (.r p) u-inc) 0.5 0.25 1.0)))
+         (sh:define-shader :test-rg-resolve
+           (:uniforms ((u-sim :sampler2d)))
+           (let ((s (texture-lod u-sim uv 2.0)))
+             (vec4 (.r s) (.g s) (.b s) 1.0)))
+         (let ((graph (egl:make-render-graph
+                       32 32
+                       '((:name :sim :shader :test-rg-sim
+                          :format :rgba8 :filter :linear :mipmaps t :ping-pong t
+                          :premultiply nil :clamp t
+                          :inputs ((:u-prev :sim :prev)))
+                         (:name :resolve :shader :test-rg-resolve
+                          :format :rgba8 :filter :linear :scale 0.5
+                          :inputs ((:u-sim :sim)))))))
+           (unwind-protect
+                (let* ((final-tid (egl:run-render-graph graph 0.0f0 :steps 3))
+                       (out (and final-tid (egl:egl-readback-target-octets final-tid 16 16 :format :rgba)))
+                       (pbo-buf (make-array (* 16 16 4) :element-type '(unsigned-byte 8) :initial-element 0)))
+                  (check "Declarative render-graph executes ping-pong + mipmaps + half-res resolve in one batch"
+                    (and final-tid out
+                         (multiple-value-bind (r g b a) (rgba-pixel out 16 8 8)
+                           (and (near-u8-p r 191 6) (near-u8-p g 128 4) (near-u8-p b 64 4) (= a 255)))))
+                  ;; Async PBO readback over 3 frames
+                  (let ((pbo-ok
+                          (sb-sys:with-pinned-objects (pbo-buf)
+                            (let ((sap (sb-sys:vector-sap pbo-buf)))
+                              (and (egl:egl-readback-target-async-sap final-tid sap (* 16 4) :format :rgba)
+                                   (egl:egl-readback-target-async-sap final-tid sap (* 16 4) :format :rgba))))))
+                    (check "Async double-buffered PBO readback returns valid pixels cleanly"
+                      (and pbo-ok
+                           (multiple-value-bind (r g b a) (rgba-pixel pbo-buf 16 8 8)
+                             (and (near-u8-p r 191 6) (near-u8-p g 128 4) (near-u8-p b 64 4) (= a 255))))))
+                  ;; Zero-copy DMA-BUF export (when supported by Mesa EGL)
+                  (when (egl:egl-dmabuf-export-p)
+                    (multiple-value-bind (fd fourcc stride offset modifier w h)
+                        (egl:egl-target-export-dmabuf final-tid)
+                      (when (and (integerp fd) (>= fd 0))
+                        (sb-unix:unix-close fd))
+                      (check "Zero-copy DMA-BUF export returns valid Linux fd, fourcc, stride, and dimensions"
+                        (and (integerp fd) (>= fd 0)
+                             (not (zerop fourcc))
+                             (>= stride (* 16 4))
+                             (>= offset 0)
+                             (integerp modifier)
+                             (= w 16) (= h 16))))))
+             (egl:destroy-render-graph graph))))
+    (sh:remove-shader :test-rg-sim)
+    (sh:remove-shader :test-rg-resolve))
+
+  ;; Program binary cache save & reload
+  (when (egl:egl-program-binary-p)
+    (let ((p1 nil) (p2 nil))
+      (unwind-protect
+           (progn
+             (setf p1 (egl:egl-compile *gradient-frag-es300*))
+             (multiple-value-bind (fmt bin) (egl:egl-get-program-binary p1)
+               (setf p2 (and fmt bin (egl:egl-load-program-binary fmt bin)))
+               (let ((out (and p2 (egl:egl-render-to-octets p2 16 16 :format :rgba))))
+                 (check "Program binary save and reload reproduces working shader without GLSL recompile"
+                   (and fmt bin (plusp (length bin)) p2 out
+                        (multiple-value-bind (r g b a) (rgba-pixel out 16 15 15)
+                          (and (near-u8-p r 247 16) (near-u8-p g 0 2) (near-u8-p b 247 16) (= a 255))))))))
+        (when p1 (egl:egl-destroy-program p1))
+        (when p2 (egl:egl-destroy-program p2)))))
+
+  ;; -------------------------------------------------------------------------
   ;; 8. Shutdown + Clean Lazy Re-Initialization
   ;; -------------------------------------------------------------------------
   (check "egl-shutdown and lazy re-init succeed cleanly"

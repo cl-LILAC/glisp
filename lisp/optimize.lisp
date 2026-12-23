@@ -433,8 +433,12 @@ reduction, and dead-binding/statement elimination on IR."
                          :args args))))
     (ir-let
      (let* ((opt-bindings (mapcar (lambda (b)
-                                    (list (first b) (second b) (third b)
-                                          (%opt-fold-ir (fourth b) :ctx ctx :fn-table fn-table)))
+                                    (if (fifth b)
+                                        (list (first b) (second b) (third b)
+                                              (%opt-fold-ir (fourth b) :ctx ctx :fn-table fn-table)
+                                              (fifth b))
+                                        (list (first b) (second b) (third b)
+                                              (%opt-fold-ir (fourth b) :ctx ctx :fn-table fn-table))))
                                   (ir-let-bindings ir)))
             (opt-body (mapcar (lambda (f) (%opt-fold-ir f :ctx ctx :fn-table fn-table))
                               (ir-let-body ir)))
@@ -568,11 +572,14 @@ fresh GLSL names for newly bound variables so inlined copies never collide."
                       (new-bindings nil))
                   (maphash (lambda (k v) (setf (gethash k new-rmap) v)) rmap)
                   (dolist (b (ir-let-bindings node))
-                    (destructuring-bind (vkey glsl ty init-ir) b
-                      (let* ((opt-init (walk init-ir new-rmap))
-                             (fresh-name (fresh glsl)))
-                        (setf (gethash glsl new-rmap) fresh-name)
-                        (push (list vkey fresh-name ty opt-init) new-bindings))))
+                    (let* ((vkey (first b))
+                           (glsl (second b))
+                           (ty (third b))
+                           (init-ir (fourth b))
+                           (opt-init (walk init-ir new-rmap))
+                           (fresh-name (fresh glsl)))
+                      (setf (gethash glsl new-rmap) fresh-name)
+                      (push (list vkey fresh-name ty opt-init) new-bindings)))
                   (make-ir-let :type (ir-node-type node)
                                :bindings (nreverse new-bindings)
                                :body (mapcar (lambda (f) (walk f new-rmap)) (ir-let-body node)))))
@@ -853,7 +860,10 @@ Returns (VALUES HOISTED-BINDINGS REWRITTEN-ROOT-IR)."
                  (ir-let
                   (let ((kept-bindings nil))
                     (dolist (b (ir-let-bindings node))
-                      (destructuring-bind (vkey glsl ty init-ir) b
+                      (let ((vkey (first b))
+                            (glsl (second b))
+                            (ty (third b))
+                            (init-ir (fourth b)))
                         (cond
                           ;; Immutable invariant binding -> hoist out of pixel loop directly!
                           ((and (not (gethash glsl mutated))

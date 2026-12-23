@@ -737,6 +737,69 @@
                         (<= (abs (- rr 204)) 1) (<= (abs (- gr 51)) 1) (<= (abs (- br 26)) 1) (= ar 255)))))))
       (sh:remove-shader :test-fg-sap)))
 
+  ;; -------------------------------------------------------------------------
+  ;; 7d. Unsigned Integer / Bitwise Ops, PCG Hash, Mixed Precision & MRT Outputs
+  ;; -------------------------------------------------------------------------
+  (check "uint, uvec, bitwise ops, float-bits-to-uint, and pcg-hash21 compile cleanly and match on CPU"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-uint-pcg
+            (:title \"PCG\" :kind :effect
+             :uniforms ((u-seed :uint :default 42)))
+            (let* ((px (uvec2 (uint (.x frag-coord)) (uint (.y frag-coord))))
+                   (h (pcg-hash21 (+ px (uvec2 u-seed (uint 7)))))
+                   (bits (float-bits-to-uint 0.5))
+                   (back (uint-bits-to-float bits))
+                   (m (bit-and (bit-or (uint 5) (uint 2)) (bit-not (uint 1)))))
+              (vec4 h back (/ (float m) 10.0) 1.0)))")
+      (unwind-protect
+           (multiple-value-bind (r g b a) (sh:shader-eval-cpu prog 0.5 0.5 16 16 0.0f0 1.0f0 '((:u-seed . 42)))
+             (let ((glsl (sh:shader-glsl prog)))
+               (and ok (null err)
+                    (search "uint pcg_hash(" glsl)
+                    (search "floatBitsToUint(" glsl)
+                    (search "uintBitsToFloat(" glsl)
+                    (search "2891336453u" glsl)
+                    (<= 0.0f0 r 1.0f0)
+                    (< (abs (- g 0.5f0)) 0.001f0)
+                    ;; ((5 | 2) & ~1) = (7 & ~1) = 6 -> 0.6
+                    (< (abs (- b 0.6f0)) 0.001f0)
+                    (= a 1.0f0))))
+        (sh:remove-shader :test-uint-pcg))))
+
+  (check "Mixed precision qualifiers emit per-uniform and per-local precision in ES 3.00 and ES 1.00"
+    (multiple-value-bind (glsl3)
+        (sh:compile-shader-glsl
+         '((let* (((tint :vec3 :mediump) (.rgb u-tint))
+                  ((acc :float :lowp) 0.5))
+             (vec4 (* tint acc) 1.0)))
+         :uniforms '((u-tint :vec4 :default #(1.0 0.5 0.25 1.0) :precision :mediump))
+         :version :es300 :precision :highp :clamp nil :premultiply nil)
+      (and (search "uniform mediump vec4 u_tint;" glsl3)
+           (search "mediump vec3 tint =" glsl3)
+           (search "lowp float acc =" glsl3)
+           (null (search "clamp(" glsl3)))))
+
+  (check "MRT :outputs emits layout(location=N) out vec4 declarations and evaluates attachment 0 on CPU"
+    (multiple-value-bind (prog ok err)
+        (sh:compile-shader-from-string
+         "(define-shader :test-mrt-shader
+            (:title \"MRT\" :kind :effect
+             :outputs ((out-pos :vec4) (out-vel :vec4)))
+            (setf out-pos (vec4 (.x uv) (.y uv) 0.25 1.0)
+                  out-vel (vec4 -0.5 2.5 0.0 1.0)))")
+      (unwind-protect
+           (multiple-value-bind (r g b a) (sh:shader-eval-cpu prog 0.5 0.75 16 16)
+             (let ((glsl (sh:shader-glsl prog)))
+               (and ok (null err)
+                    (search "layout(location = 0) out vec4 out_pos;" glsl)
+                    (search "layout(location = 1) out vec4 out_vel;" glsl)
+                    (< (abs (- r 0.5f0)) 0.01f0)
+                    (< (abs (- g 0.75f0)) 0.01f0)
+                    (< (abs (- b 0.25f0)) 0.01f0)
+                    (= a 1.0f0))))
+        (sh:remove-shader :test-mrt-shader))))
+
   (check "Every external symbol of #:GLISP carries a non-empty docstring"
     (let ((pkg (find-package '#:glisp))
           (missing nil)

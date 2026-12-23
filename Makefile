@@ -7,7 +7,7 @@ SBCL_HEAP_MB ?= 512
 BUILD_DIR    := build
 EGL_SO       := $(BUILD_DIR)/libglisp_egl.so
 
-.PHONY: all egl test-compiler test-egl test bench clean
+.PHONY: all egl test-compiler test-egl test bench bench-egl clean
 
 all: egl
 
@@ -30,6 +30,9 @@ test: test-compiler test-egl
 
 bench:
 	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive --load tests/bench-glisp.lisp
+
+bench-egl: egl
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive --load tests/bench-glisp-egl.lisp
 
 clean:
 	rm -rf $(BUILD_DIR)

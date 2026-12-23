@@ -111,6 +111,7 @@
   (min nil)
   (max nil)
   (step nil)
+  (precision nil)
   (doc "" :type string))
 
 (dolist (pair '((make-shader-uniform-spec . "Construct a SHADER-UNIFORM-SPEC descriptor.")
@@ -159,6 +160,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
    (source-form   :initarg :source-form   :initform nil :accessor shader-source-form)
    (source-string :initarg :source-string :initform ""  :accessor shader-source-string)
    (body-forms    :initarg :body-forms    :initform nil :accessor %shader-body-forms)
+   (output-specs  :initarg :output-specs  :initform nil :accessor %shader-output-specs)
    (uniform-specs :initarg :uniform-specs :initform nil :accessor shader-uniform-specs)
    (glsl          :initarg :glsl          :initform ""  :accessor shader-glsl)
    (glsl-cache    :initarg :glsl-cache    :initform nil :accessor %shader-glsl-cache)
@@ -257,9 +259,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     clean))
 
 (defun %valid-shader-type-p (ty)
-  (and (member ty '(:float :int :bool :void
+  (and (member ty '(:float :int :uint :bool :void
                     :vec2 :vec3 :vec4
                     :ivec2 :ivec3 :ivec4
+                    :uvec2 :uvec3 :uvec4
                     :bvec2 :bvec3 :bvec4
                     :mat2 :mat3 :mat4
                     :sampler2d))
@@ -267,9 +270,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 
 (defun %type-glsl-name (ty)
   (ecase ty
-    (:float "float") (:int "int") (:bool "bool") (:void "void")
+    (:float "float") (:int "int") (:uint "uint") (:bool "bool") (:void "void")
     (:vec2 "vec2") (:vec3 "vec3") (:vec4 "vec4")
     (:ivec2 "ivec2") (:ivec3 "ivec3") (:ivec4 "ivec4")
+    (:uvec2 "uvec2") (:uvec3 "uvec3") (:uvec4 "uvec4")
     (:bvec2 "bvec2") (:bvec3 "bvec3") (:bvec4 "bvec4")
     (:mat2 "mat2") (:mat3 "mat3") (:mat4 "mat4")
     (:sampler2d "sampler2D")))
@@ -278,25 +282,26 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
   (case ty
     ((:float :vec2 :vec3 :vec4 :mat2 :mat3 :mat4) :float)
     ((:int :ivec2 :ivec3 :ivec4) :int)
+    ((:uint :uvec2 :uvec3 :uvec4) :uint)
     ((:bool :bvec2 :bvec3 :bvec4) :bool)
     (otherwise nil)))
 
 (defun %type-arity (ty)
   (case ty
-    ((:float :int :bool) 1)
-    ((:vec2 :ivec2 :bvec2) 2)
-    ((:vec3 :ivec3 :bvec3) 3)
-    ((:vec4 :ivec4 :bvec4) 4)
+    ((:float :int :uint :bool) 1)
+    ((:vec2 :ivec2 :uvec2 :bvec2) 2)
+    ((:vec3 :ivec3 :uvec3 :bvec3) 3)
+    ((:vec4 :ivec4 :uvec4 :bvec4) 4)
     (:mat2 4)
     (:mat3 9)
     (:mat4 16)
     (otherwise 0)))
 
 (defun %scalar-type-p (ty)
-  (and (member ty '(:float :int :bool)) t))
+  (and (member ty '(:float :int :uint :bool)) t))
 
 (defun %vector-type-p (ty)
-  (and (member ty '(:vec2 :vec3 :vec4 :ivec2 :ivec3 :ivec4 :bvec2 :bvec3 :bvec4)) t))
+  (and (member ty '(:vec2 :vec3 :vec4 :ivec2 :ivec3 :ivec4 :uvec2 :uvec3 :uvec4 :bvec2 :bvec3 :bvec4)) t))
 
 (defun %matrix-type-p (ty)
   (and (member ty '(:mat2 :mat3 :mat4)) t))
@@ -310,8 +315,14 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 (defun %int-gen-type-p (ty)
   (and (member ty '(:int :ivec2 :ivec3 :ivec4)) t))
 
+(defun %uint-gen-type-p (ty)
+  (and (member ty '(:uint :uvec2 :uvec3 :uvec4)) t))
+
+(defun %integer-gen-type-p (ty)
+  (or (%int-gen-type-p ty) (%uint-gen-type-p ty)))
+
 (defun %numeric-gen-type-p (ty)
-  (or (%float-gen-type-p ty) (%int-gen-type-p ty)))
+  (or (%float-gen-type-p ty) (%int-gen-type-p ty) (%uint-gen-type-p ty)))
 
 (defun %make-vector-type (base arity)
   (if (= arity 1)
@@ -319,6 +330,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
       (ecase base
         (:float (ecase arity (2 :vec2) (3 :vec3) (4 :vec4)))
         (:int   (ecase arity (2 :ivec2) (3 :ivec3) (4 :ivec4)))
+        (:uint  (ecase arity (2 :uvec2) (3 :uvec3) (4 :uvec4)))
         (:bool  (ecase arity (2 :bvec2) (3 :bvec3) (4 :bvec4))))))
 
 (defun %format-glsl-float (val)
@@ -432,6 +444,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 
 (defstruct compile-ctx
   (uniforms nil :type list)                   ; list of shader-uniform-spec
+  (outputs nil :type list)                    ; optional list of (key glsl-name :vec4) for MRT
   (version :es300 :type keyword)              ; :es300 or :es100
   (precision :highp :type keyword)            ; :highp, :mediump, or :lowp
   (loop-depth 0 :type fixnum)                 ; nesting depth for break/continue validation
@@ -517,6 +530,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
   (case ty
     (:float 0.0f0)
     (:int 0)
+    (:uint 0)
     (:bool nil)
     (:vec2 (make-array 2 :element-type 'single-float :initial-element 0.0f0))
     (:vec3 (make-array 3 :element-type 'single-float :initial-element 0.0f0))
@@ -524,6 +538,9 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (:ivec2 (make-array 2 :element-type 'fixnum :initial-element 0))
     (:ivec3 (make-array 3 :element-type 'fixnum :initial-element 0))
     (:ivec4 (make-array 4 :element-type 'fixnum :initial-element 0))
+    (:uvec2 (make-array 2 :element-type '(unsigned-byte 32) :initial-element 0))
+    (:uvec3 (make-array 3 :element-type '(unsigned-byte 32) :initial-element 0))
+    (:uvec4 (make-array 4 :element-type '(unsigned-byte 32) :initial-element 0))
     (:bvec2 (make-array 2 :initial-element nil))
     (:bvec3 (make-array 3 :initial-element nil))
     (:bvec4 (make-array 4 :initial-element nil))
@@ -543,6 +560,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
      (if (eq ty :bool) nil (%default-value-for-type ty)))
     ((eq ty :float) (float val 1.0f0))
     ((eq ty :int) (truncate val))
+    ((eq ty :uint) (logand #xFFFFFFFF (truncate val)))
     ((eq ty :bool) (not (null val)))
     ((eq ty :sampler2d) val)
     ((member ty '(:vec2 :vec3 :vec4 :mat2 :mat3 :mat4))
@@ -568,6 +586,18 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
           (let ((len (length val)))
             (dotimes (i (min n len) arr)
               (setf (aref arr i) (truncate (elt val i))))))
+         (t arr))))
+    ((member ty '(:uvec2 :uvec3 :uvec4))
+     (let* ((n (%type-arity ty))
+            (arr (make-array n :element-type '(unsigned-byte 32) :initial-element 0)))
+       (cond
+         ((numberp val)
+          (let ((uv (logand #xFFFFFFFF (truncate val))))
+            (dotimes (i n arr) (setf (aref arr i) uv))))
+         ((or (vectorp val) (listp val))
+          (let ((len (length val)))
+            (dotimes (i (min n len) arr)
+              (setf (aref arr i) (logand #xFFFFFFFF (truncate (elt val i)))))))
          (t arr))))
     ((member ty '(:bvec2 :bvec3 :bvec4))
      (let* ((n (%type-arity ty))
@@ -609,7 +639,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
               (min-v (getf plist :min))
               (max-v (getf plist :max))
               (step-v (getf plist :step))
+              (prec-v (getf plist :precision))
               (doc (or (getf plist :doc) (getf plist :documentation) "")))
+         (when (and prec-v (not (member prec-v '(:highp :mediump :lowp))))
+           (%compile-error raw "Invalid uniform precision ~S (expected :HIGHP, :MEDIUMP, or :LOWP)" prec-v))
          (make-shader-uniform-spec
           :name name
           :glsl-name glsl-name
@@ -618,6 +651,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
           :min min-v
           :max max-v
           :step step-v
+          :precision prec-v
           :doc (if (stringp doc) doc (princ-to-string doc))))))
     (t
      (%compile-error raw "Malformed uniform specification ~S" raw))))
@@ -710,6 +744,8 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     ((and (member lt '(:vec2 :vec3 :vec4)) (eq rt :float)) lt)
     ((and (eq lt :int) (member rt '(:ivec2 :ivec3 :ivec4))) rt)
     ((and (member lt '(:ivec2 :ivec3 :ivec4)) (eq rt :int)) lt)
+    ((and (eq lt :uint) (member rt '(:uvec2 :uvec3 :uvec4))) rt)
+    ((and (member lt '(:uvec2 :uvec3 :uvec4)) (eq rt :uint)) lt)
     ;; Scalar-matrix broadcasting
     ((and (eq lt :float) (%matrix-type-p rt)) rt)
     ((and (%matrix-type-p lt) (eq rt :float)) lt)
@@ -729,11 +765,19 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 (defun %analyze-ctor (target-type args form env ctx)
   (when (null args)
     (%compile-error form "Constructor ~S requires at least one argument" target-type))
+  (when (%uint-gen-type-p target-type)
+    (%require-es300 ctx form target-type))
   (let ((arg-irs (mapcar (lambda (a) (%analyze-form a env ctx t)) args)))
     (dolist (a arg-irs)
       (when (or (eq (ir-node-type a) :void) (eq (ir-node-type a) :sampler2d))
         (%compile-error form "Invalid argument type ~S to constructor ~S" (ir-node-type a) target-type)))
     (cond
+      ;; Direct unsigned integer literal (uint N) -> ir-lit :uint (avoids signed int32 overflow in GLSL)
+      ((and (eq target-type :uint)
+            (= (length arg-irs) 1)
+            (ir-lit-p (first arg-irs))
+            (integerp (ir-lit-value (first arg-irs))))
+       (make-ir-lit :type :uint :value (logand #xFFFFFFFF (ir-lit-value (first arg-irs)))))
       ;; Scalar constructor: 1 scalar or vector arg
       ((%scalar-type-p target-type)
        (unless (= (length arg-irs) 1)
@@ -858,6 +902,9 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
              ((and (%int-gen-type-p t0) (eq t1 :int))
               (make-ir-call :type t0 :kind :builtin :name op
                             :glsl-name (string-downcase (symbol-name op)) :args arg-irs))
+             ((and (%uint-gen-type-p t0) (eq t1 :uint))
+              (make-ir-call :type t0 :kind :builtin :name op
+                            :glsl-name (string-downcase (symbol-name op)) :args arg-irs))
              (t (%compile-error form "Type mismatch in ~S: ~S and ~S" op t0 t1)))))
         ;; mod: (float-gen, float-gen) or (float-gen, :float)
         ((eq op :mod)
@@ -896,6 +943,8 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
              ((and (%float-gen-type-p t0) (eq t1 :float) (eq t2 :float))
               (make-ir-call :type t0 :kind :builtin :name :clamp :glsl-name "clamp" :args arg-irs))
              ((and (%int-gen-type-p t0) (eq t1 :int) (eq t2 :int))
+              (make-ir-call :type t0 :kind :builtin :name :clamp :glsl-name "clamp" :args arg-irs))
+             ((and (%uint-gen-type-p t0) (eq t1 :uint) (eq t2 :uint))
               (make-ir-call :type t0 :kind :builtin :name :clamp :glsl-name "clamp" :args arg-irs))
              (t (%compile-error form "Type mismatch in CLAMP: ~S, ~S, ~S" t0 t1 t2)))))
         ;; mix: (gen, gen, gen) or (gen, gen, :float)
@@ -955,14 +1004,82 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
            (unless (and (%float-gen-type-p t0) (eq t0 t1) (eq t0 t2))
              (%compile-error form "FACEFORWARD requires 3 matching float/vec args, got ~S, ~S, ~S" t0 t1 t2))
            (make-ir-call :type t0 :kind :builtin :name :faceforward :glsl-name "faceforward" :args arg-irs)))
-        ;; imod / %: integer modulo (ES 3.00)
+        ;; imod / %: integer or unsigned integer modulo (ES 3.00)
         ((member op '(:imod :%))
          (%require-es300 ctx form op)
          (check-arity 2)
          (let ((t0 (a-type 0)) (t1 (a-type 1)))
-           (unless (and (%int-gen-type-p t0) (or (eq t0 t1) (eq t1 :int)))
-             (%compile-error form "~S requires (int/ivec, matching-or-int), got ~S and ~S" op t0 t1))
+           (unless (or (and (%int-gen-type-p t0) (or (eq t0 t1) (eq t1 :int)))
+                       (and (%uint-gen-type-p t0) (or (eq t0 t1) (eq t1 :uint))))
+             (%compile-error form "~S requires (int/ivec or uint/uvec), got ~S and ~S" op t0 t1))
            (make-ir-call :type t0 :kind :builtin :name :imod :glsl-name "%" :args arg-irs)))
+        ;; Bitwise operators: bit-and, bit-or, bit-xor, bit-not, shl, shr (ES 3.00)
+        ((member op '(:bit-and :bit-or :bit-xor))
+         (%require-es300 ctx form op)
+         (check-arity 2)
+         (let ((t0 (a-type 0)) (t1 (a-type 1)))
+           (unless (or (and (%int-gen-type-p t0) (or (eq t0 t1) (eq t1 :int)))
+                       (and (%uint-gen-type-p t0) (or (eq t0 t1) (eq t1 :uint))))
+             (%compile-error form "~S requires matching int/uint scalar/vector, got ~S and ~S" op t0 t1))
+           (make-ir-call :type t0 :kind :builtin :name op
+                         :glsl-name (ecase op (:bit-and "&") (:bit-or "|") (:bit-xor "^"))
+                         :args arg-irs)))
+        ((eq op :bit-not)
+         (%require-es300 ctx form :bit-not)
+         (check-arity 1)
+         (let ((t0 (a-type 0)))
+           (unless (%integer-gen-type-p t0)
+             (%compile-error form "BIT-NOT requires int/ivec/uint/uvec, got ~S" t0))
+           (make-ir-call :type t0 :kind :builtin :name :bit-not :glsl-name "~" :args arg-irs)))
+        ((member op '(:shl :shr))
+         (%require-es300 ctx form op)
+         (check-arity 2)
+         (let ((t0 (a-type 0)) (t1 (a-type 1)))
+           (unless (and (%integer-gen-type-p t0)
+                        (%integer-gen-type-p t1)
+                        (or (= (%type-arity t0) (%type-arity t1))
+                            (= (%type-arity t1) 1)))
+             (%compile-error form "~S requires integer/uint operand and shift amount, got ~S and ~S" op t0 t1))
+           (make-ir-call :type t0 :kind :builtin :name op
+                         :glsl-name (ecase op (:shl "<<") (:shr ">>"))
+                         :args arg-irs)))
+        ;; IEEE-754 bitcasts (ES 3.00)
+        ((eq op :float-bits-to-uint)
+         (%require-es300 ctx form :float-bits-to-uint)
+         (check-arity 1)
+         (let ((t0 (a-type 0)))
+           (unless (%float-gen-type-p t0)
+             (%compile-error form "FLOAT-BITS-TO-UINT requires float/vec, got ~S" t0))
+           (make-ir-call :type (%make-vector-type :uint (%type-arity t0))
+                         :kind :builtin :name :float-bits-to-uint
+                         :glsl-name "floatBitsToUint" :args arg-irs)))
+        ((eq op :uint-bits-to-float)
+         (%require-es300 ctx form :uint-bits-to-float)
+         (check-arity 1)
+         (let ((t0 (a-type 0)))
+           (unless (%uint-gen-type-p t0)
+             (%compile-error form "UINT-BITS-TO-FLOAT requires uint/uvec, got ~S" t0))
+           (make-ir-call :type (%make-vector-type :float (%type-arity t0))
+                         :kind :builtin :name :uint-bits-to-float
+                         :glsl-name "uintBitsToFloat" :args arg-irs)))
+        ((eq op :float-bits-to-int)
+         (%require-es300 ctx form :float-bits-to-int)
+         (check-arity 1)
+         (let ((t0 (a-type 0)))
+           (unless (%float-gen-type-p t0)
+             (%compile-error form "FLOAT-BITS-TO-INT requires float/vec, got ~S" t0))
+           (make-ir-call :type (%make-vector-type :int (%type-arity t0))
+                         :kind :builtin :name :float-bits-to-int
+                         :glsl-name "floatBitsToInt" :args arg-irs)))
+        ((eq op :int-bits-to-float)
+         (%require-es300 ctx form :int-bits-to-float)
+         (check-arity 1)
+         (let ((t0 (a-type 0)))
+           (unless (%int-gen-type-p t0)
+             (%compile-error form "INT-BITS-TO-FLOAT requires int/ivec, got ~S" t0))
+           (make-ir-call :type (%make-vector-type :float (%type-arity t0))
+                         :kind :builtin :name :int-bits-to-float
+                         :glsl-name "intBitsToFloat" :args arg-irs)))
         ;; any, all: (bvec2..4) -> :bool
         ((member op '(:any :all))
          (check-arity 1)
@@ -1090,14 +1207,17 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
 (defun %parse-let-binding-lhs (lhs form)
   (cond
     ((and (symbolp lhs) (not (keywordp lhs)) (not (member lhs '(t nil))))
-     (values (%sym-key lhs) nil))
-    ((and (consp lhs) (= (length lhs) 2)
+     (values (%sym-key lhs) nil nil))
+    ((and (consp lhs) (<= 2 (length lhs) 3)
           (symbolp (first lhs)) (not (keywordp (first lhs))) (not (member (first lhs) '(t nil)))
           (keywordp (second lhs)))
-     (let ((ty (second lhs)))
+     (let ((ty (second lhs))
+           (prec (third lhs)))
        (unless (and (%valid-shader-type-p ty) (not (eq ty :void)))
          (%compile-error form "Invalid explicit variable type ~S in ~S" ty lhs))
-       (values (%sym-key (first lhs)) ty)))
+       (when (and prec (not (member prec '(:highp :mediump :lowp))))
+         (%compile-error form "Invalid variable precision ~S in ~S (expected :HIGHP, :MEDIUMP, or :LOWP)" prec lhs))
+       (values (%sym-key (first lhs)) ty prec)))
     (t (%compile-error form "Invalid binding target ~S in LET/LET*" lhs))))
 
 (defun %analyze-let (sequential-p raw-bindings body form env ctx value-needed-p)
@@ -1109,7 +1229,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (dolist (b raw-bindings)
       (unless (and (consp b) (= (length b) 2))
         (%compile-error form "Malformed LET/LET* binding ~S (expected (var init))" b))
-      (multiple-value-bind (vkey decl-ty) (%parse-let-binding-lhs (first b) form)
+      (multiple-value-bind (vkey decl-ty decl-prec) (%parse-let-binding-lhs (first b) form)
         (let* ((init-ir (%analyze-form (second b) (if sequential-p cur-env env) ctx t))
                (init-ty (ir-node-type init-ir)))
           (when (eq init-ty :void)
@@ -1120,7 +1240,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
           (let* ((glsl-name (%fresh-glsl-name ctx vkey))
                  (entry (make-env-binding :key vkey :glsl-name glsl-name :type init-ty
                                           :kind :local :writable-p t)))
-            (push (list vkey glsl-name init-ty init-ir) ir-bindings)
+            (push (if decl-prec
+                      (list vkey glsl-name init-ty init-ir decl-prec)
+                      (list vkey glsl-name init-ty init-ir))
+                  ir-bindings)
             (if sequential-p
                 (push entry cur-env)
                 (push entry pending-env-entries))))))
@@ -1448,13 +1571,14 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
               (if (member op '(:eq :neq))
                   (when (or (eq lt :void) (eq lt :sampler2d))
                     (%compile-error form "Cannot compare ~S with ~S" lt head))
-                  (unless (member lt '(:float :int))
-                    (%compile-error form "Ordering comparison ~S requires :FLOAT or :INT, got ~S" head lt)))
+                  (unless (member lt '(:float :int :uint))
+                    (%compile-error form "Ordering comparison ~S requires :FLOAT, :INT, or :UINT, got ~S" head lt)))
               (make-ir-binary :type :bool :op op :left l :right r)))
            ;; Constructors
-           ((member head '(:float :int :bool
+           ((member head '(:float :int :uint :bool
                            :vec2 :vec3 :vec4
                            :ivec2 :ivec3 :ivec4
+                           :uvec2 :uvec3 :uvec4
                            :bvec2 :bvec3 :bvec4
                            :mat2 :mat3 :mat4))
             (%analyze-ctor head args form env ctx))
@@ -1540,6 +1664,7 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
      (ecase (ir-node-type ir)
        (:float (%format-glsl-float (ir-lit-value ir)))
        (:int   (format nil "~D" (ir-lit-value ir)))
+       (:uint  (format nil "~Du" (logand #xFFFFFFFF (ir-lit-value ir))))
        (:bool  (if (ir-lit-value ir) "true" "false"))))
     (ir-var
      (ir-var-glsl-name ir))
@@ -1584,8 +1709,11 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
        (cond
          ((and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :tex-size))
           (format nil "textureSize(~A, 0)" (first arg-strs)))
-         ((and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :imod))
-          (format nil "(~A % ~A)" (first arg-strs) (second arg-strs)))
+         ((and (eq (ir-call-kind ir) :builtin)
+               (member (ir-call-name ir) '(:imod :bit-and :bit-or :bit-xor :shl :shr)))
+          (format nil "(~A ~A ~A)" (first arg-strs) (ir-call-glsl-name ir) (second arg-strs)))
+         ((and (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :bit-not))
+          (format nil "(~~~A)" (first arg-strs)))
          ((and es100-p (eq (ir-call-kind ir) :builtin) (eq (ir-call-name ir) :trunc))
           (let ((a (first arg-strs)))
             (format nil "(sign(~A) * floor(abs(~A)))" a a)))
@@ -1595,11 +1723,16 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
           (format nil "~A(~{~A~^, ~})" (ir-call-glsl-name ir) arg-strs)))))
     (ir-let
      (dolist (b (ir-let-bindings ir))
-       (destructuring-bind (vkey glsl-name ty init-ir) b
-         (declare (ignore vkey))
-         (let ((init-expr (%emit-glsl-expr init-ir ctx stream indent)))
-           (%write-indent stream indent)
-           (format stream "~A ~A = ~A;~%" (%type-glsl-name ty) glsl-name init-expr))))
+       (let* ((glsl-name (second b))
+              (ty (third b))
+              (init-ir (fourth b))
+              (bprec (fifth b))
+              (init-expr (%emit-glsl-expr init-ir ctx stream indent)))
+         (%write-indent stream indent)
+         (if bprec
+             (format stream "~A ~A ~A = ~A;~%"
+                     (%precision-glsl-name bprec) (%type-glsl-name ty) glsl-name init-expr)
+             (format stream "~A ~A = ~A;~%" (%type-glsl-name ty) glsl-name init-expr))))
      (let ((forms (ir-let-body ir)))
        (loop for tail on forms do
          (if (null (cdr tail))
@@ -1716,9 +1849,10 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     (:mediump "mediump")
     (:lowp "lowp")))
 
-(defun %emit-glsl-program (root-ir ctx uniform-specs &key (premultiply t))
+(defun %emit-glsl-program (root-ir ctx uniform-specs &key (premultiply t) (clamp t))
   (let* ((es100-p (eq (compile-ctx-version ctx) :es100))
          (prec (%precision-glsl-name (compile-ctx-precision ctx)))
+         (outputs (compile-ctx-outputs ctx))
          (out-var (if es100-p "gl_FragColor" "fragColor")))
     (with-output-to-string (s)
       (if es100-p
@@ -1732,7 +1866,12 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
             (format s "precision ~A float;~%" prec)
             (format s "precision ~A int;~%~%" prec)
             (format s "in vec2 v_uv;~%")
-            (format s "out vec4 fragColor;~%~%")))
+            (if outputs
+                (loop for (nil oglsl oty) in outputs
+                      for loc from 0 do
+                        (format s "layout(location = ~D) out ~A ~A;~%" loc (%type-glsl-name oty) oglsl))
+                (format s "out vec4 fragColor;~%"))
+            (format s "~%")))
       ;; A float precision declaration does not apply to sampler results.
       ;; Preserve the requested precision when decoding packed texture data.
       (when (find :sampler2d uniform-specs :key #'shader-uniform-type)
@@ -1742,9 +1881,14 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
       (format s "uniform float u_scale;~%")
       (format s "uniform vec4 u_mouse;~%")
       (dolist (u uniform-specs)
-        (format s "uniform ~A ~A;~%"
-                (%type-glsl-name (shader-uniform-type u))
-                (shader-uniform-glsl-name u)))
+        (if (shader-uniform-precision u)
+            (format s "uniform ~A ~A ~A;~%"
+                    (%precision-glsl-name (shader-uniform-precision u))
+                    (%type-glsl-name (shader-uniform-type u))
+                    (shader-uniform-glsl-name u))
+            (format s "uniform ~A ~A;~%"
+                    (%type-glsl-name (shader-uniform-type u))
+                    (shader-uniform-glsl-name u))))
       (format s "~%")
       ;; Helper functions in topological order
       (dolist (fn-ir (reverse (compile-ctx-fn-order ctx)))
@@ -1765,11 +1909,15 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
       (format s "void main() {~%")
       (format s "  vec2 uv = v_uv;~%")
       (format s "  vec2 frag_coord = uv * u_resolution;~%")
-      (let ((res (%emit-glsl-expr root-ir ctx s 2)))
-        (format s "  vec4 _glisp_out = clamp((~A), 0.0, 1.0);~%" res)
-        (if premultiply
-            (format s "  ~A = vec4(_glisp_out.rgb * _glisp_out.a, _glisp_out.a);~%" out-var)
-            (format s "  ~A = _glisp_out;~%" out-var)))
+      (if outputs
+          (%emit-glsl-stmt root-ir ctx s 2)
+          (let ((res (%emit-glsl-expr root-ir ctx s 2)))
+            (if clamp
+                (format s "  vec4 _glisp_out = clamp((~A), 0.0, 1.0);~%" res)
+                (format s "  vec4 _glisp_out = (~A);~%" res))
+            (if premultiply
+                (format s "  ~A = vec4(_glisp_out.rgb * _glisp_out.a, _glisp_out.a);~%" out-var)
+                (format s "  ~A = _glisp_out;~%" out-var))))
       (format s "}~%"))))
 
 ;;; ---------------------------------------------------------------------------
@@ -2640,9 +2788,13 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
                     :dotimes :for :while :break :continue :discard
                     :not :and :or :+ :- :* :/
                     := :/= :< :<= :> :>= :swizzle
-                    :float :int :bool :vec2 :vec3 :vec4 :ivec2 :ivec3 :ivec4
+                    :float :int :uint :bool :vec2 :vec3 :vec4
+                    :ivec2 :ivec3 :ivec4 :uvec2 :uvec3 :uvec4
                     :bvec2 :bvec3 :bvec4 :mat2 :mat3 :mat4
                     :abs :sign :atan :min :max :mod :imod :% :pow :step :clamp :mix
+                    :bit-and :bit-or :bit-xor :bit-not :shl :shr
+                    :float-bits-to-uint :uint-bits-to-float
+                    :float-bits-to-int :int-bits-to-float
                     :smoothstep :length :distance :dot :cross :reflect :refract
                     :faceforward :any :all :transpose :inverse :determinant
                     :sample :texel-fetch :texture-lod :tex-size))
@@ -2661,56 +2813,90 @@ and optional integer texel evaluator TEXEL-FN (ix iy -> vec4)."
     ((listp body-forms) body-forms)
     (t (list body-forms))))
 
-(defun compile-shader-glsl (body-forms &key uniforms (premultiply t) (version :es300) (precision :highp))
-  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS specs) into GLSL ES.
-VERSION may be :ES300 (#version 300 es, default) or :ES100 (#version 100 / GLES 2.0).
+(defun %parse-output-specs (outputs)
+  (let ((parsed nil))
+    (dolist (raw outputs)
+      (unless (and (consp raw) (= (length raw) 2)
+                   (symbolp (first raw)) (eq (second raw) :vec4))
+        (%compile-error raw "MRT output spec must be (name :vec4), got ~S" raw))
+      (let* ((okey (%sym-key (first raw)))
+             (oglsl (shader-glsl-identifier okey :avoid-reserved t)))
+        (push (list okey oglsl :vec4) parsed)))
+    (setf parsed (nreverse parsed))
+    (when (> (length parsed) 4)
+      (%compile-error outputs "At most 4 MRT :OUTPUTS are supported, got ~D" (length parsed)))
+    parsed))
+
+(defun compile-shader-glsl (body-forms &key uniforms outputs (premultiply t) (clamp t)
+                                         (version :es300) (precision :highp))
+  "Compile Common Lisp shader BODY-FORMS (with optional UNIFORMS and MRT OUTPUTS specs)
+into GLSL ES. VERSION may be :ES300 (#version 300 es, default) or :ES100 (#version 100 / GLES 2.0).
 PRECISION may be :HIGHP (default), :MEDIUMP, or :LOWP.
 When PREMULTIPLY is true (default), output writes premultiplied alpha; when NIL, straight RGBA.
+When CLAMP is true (default), single-target output is clamped to [0, 1]; pass NIL for HDR/float FBOs.
+OUTPUTS is an optional list of 1..4 (NAME :VEC4) MRT attachments (ES 3.00 only).
 Returns (VALUES GLSL-STRING UNIFORM-SPECS COMPILED-AST-PAIR) where COMPILED-AST-PAIR is (CONS ROOT-IR CTX)."
   (unless (member version '(:es300 :es100))
     (%compile-error version "Unsupported GLSL target version ~S (expected :ES300 or :ES100)" version))
   (unless (member precision '(:highp :mediump :lowp))
     (%compile-error precision "Unsupported GLSL precision ~S (expected :HIGHP, :MEDIUMP, or :LOWP)" precision))
+  (when (and outputs (eq version :es100))
+    (%compile-error outputs "Multiple render target :OUTPUTS require GLSL ES 3.00 (:version :es300)"))
   (let* ((forms (%normalize-body-forms body-forms))
          (u-specs (mapcar #'%parse-uniform-spec uniforms))
-         (ctx (make-compile-ctx :uniforms u-specs :version version :precision precision))
+         (out-specs (%parse-output-specs outputs))
+         (ctx (make-compile-ctx :uniforms u-specs :outputs out-specs
+                                :version version :precision precision))
          (env (%make-base-env u-specs :include-frag-inputs t)))
     ;; Reserve built-in variable names in main() so user locals never shadow them in GLSL
     (dolist (reserved '("uv" "frag_coord" "u_resolution" "u_time" "u_scale" "u_mouse"))
       (setf (gethash reserved (compile-ctx-used-names ctx)) 1))
     (dolist (u u-specs)
       (setf (gethash (shader-uniform-glsl-name u) (compile-ctx-used-names ctx)) 1))
-    (let ((root-ir (%analyze-body forms env ctx t forms)))
-      (unless (eq (ir-node-type root-ir) :vec4)
+    (dolist (o out-specs)
+      (destructuring-bind (okey oglsl oty) o
+        (setf (gethash oglsl (compile-ctx-used-names ctx)) 1)
+        (push (make-env-binding :key okey :glsl-name oglsl :type oty
+                                :kind :builtin :writable-p t)
+              env)))
+    (let ((root-ir (%analyze-body forms env ctx (null out-specs) forms)))
+      (unless (or out-specs (eq (ir-node-type root-ir) :vec4))
         (%compile-error forms "Fragment shader body must return :VEC4, got ~S"
                         (ir-node-type root-ir)))
       (setf root-ir (%optimize-ir root-ir ctx))
-      (let ((glsl (%emit-glsl-program root-ir ctx u-specs :premultiply premultiply)))
+      (let ((glsl (%emit-glsl-program root-ir ctx u-specs
+                                      :premultiply premultiply
+                                      :clamp clamp)))
         (values glsl u-specs (cons root-ir ctx))))))
 
-(defun shader-glsl-for (shader &key (version :es300) (precision :highp) (premultiply t))
+(defun shader-glsl-for (shader &key (version :es300) (precision :highp) (premultiply t) (clamp t))
   "Return cached GLSL source for registered SHADER targeting VERSION (:ES300 or :ES100),
-PRECISION (:HIGHP, :MEDIUMP, or :LOWP), and PREMULTIPLY (T or NIL).
-Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previously cached variant."
+PRECISION (:HIGHP, :MEDIUMP, or :LOWP), PREMULTIPLY (T or NIL), and CLAMP (T or NIL).
+Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T T) or any previously cached variant."
   (let ((prog (find-shader shader)))
     (unless prog
       (error "Unknown shader ~S" shader))
-    (when (and (eq version :es300) (eq precision :highp) premultiply)
+    (when (and (eq version :es300) (eq precision :highp) premultiply clamp)
       (return-from shader-glsl-for (shader-glsl prog)))
-    (let ((cache (%shader-glsl-cache prog)))
+    (let ((cache (%shader-glsl-cache prog))
+          (pm (not (null premultiply)))
+          (cl (not (null clamp))))
       (dolist (entry cache)
         (let ((k (car entry)))
           (when (and (eq (first k) version)
                      (eq (second k) precision)
-                     (eq (third k) (not (null premultiply))))
+                     (eq (third k) pm)
+                     (eq (fourth k) cl))
             (return-from shader-glsl-for (cdr entry)))))
       (multiple-value-bind (glsl)
           (compile-shader-glsl (%shader-body-forms prog)
                                :uniforms (shader-uniform-specs prog)
-                               :premultiply (not (null premultiply))
+                               :outputs (%shader-output-specs prog)
+                               :premultiply pm
+                               :clamp cl
                                :version version
                                :precision precision)
-        (push (cons (list version precision (not (null premultiply))) glsl)
+        (push (cons (list version precision pm cl) glsl)
               (%shader-glsl-cache prog))
         glsl))))
 
@@ -2743,11 +2929,14 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
          (uniforms (if (member :uniforms options)
                        (getf options :uniforms)
                        (and existing (shader-uniform-specs existing))))
+         (outputs (if (member :outputs options)
+                      (getf options :outputs)
+                      (and existing (%shader-output-specs existing))))
          (src-form (or source-form
                        `(define-shader ,(or key :anonymous) ,options ,@body-forms)))
          (src-str (or source-string (%format-shader-source src-form))))
     (multiple-value-bind (glsl u-specs ast-pair)
-        (compile-shader-glsl body-forms :uniforms uniforms)
+        (compile-shader-glsl body-forms :uniforms uniforms :outputs outputs)
       (multiple-value-bind (cpu-fn cpu-sap-fn)
           (%compile-shader-cpu-backends (car ast-pair) (cdr ast-pair) u-specs)
         (if existing
@@ -2759,6 +2948,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
                     (shader-source-form existing) src-form
                     (shader-source-string existing) src-str
                     (%shader-body-forms existing) body-forms
+                    (%shader-output-specs existing) outputs
                     (shader-uniform-specs existing) u-specs
                     (shader-glsl existing) glsl
                     (%shader-glsl-cache existing) nil
@@ -2777,6 +2967,7 @@ Allocates 0 B on repeated lookups for the default (:ES300 :HIGHP T) or any previ
                                        :source-form src-form
                                        :source-string src-str
                                        :body-forms body-forms
+                                       :output-specs outputs
                                        :uniform-specs u-specs
                                        :glsl glsl
                                        :glsl-cache nil
